@@ -487,10 +487,14 @@ export class ProviderDiscovery {
         ]).finally(() => clearTimeout(timer))
       : await ordered;
     if (first !== late && first) return first;
-    if (first === late) ordered.catch(() => {});
     if (early) {
       const found = await early;
       reasons.push(...mxReasons);
+      if (found) return found;
+    }
+    // No mx answer: a source still running may answer until the time is up.
+    if (first === late) {
+      const found = await ordered;
       if (found) return found;
     }
     log.info({ domain, reasons }, "discovery found no usable mail servers");
@@ -607,8 +611,10 @@ export function storedDiscoveredProvider(domain: string, json: string, config: D
   const source = DISCOVERY_SOURCES.find((s) => s === p?.discovered?.source);
   if (!imap || !smtp || !source) return null;
   // Guessed names are used only while guessing is on, and only below the domain itself.
-  if (source === "mx" && (!config.sources.includes("mx") || !underDomain(imap.host, domain) || !underDomain(smtp.host, domain))) {
-    return null;
+  if (source === "mx") {
+    const ascii = domainToASCII(domain.trim().toLowerCase());
+    const own = ascii ? plainHostName(ascii) : null;
+    if (!config.sources.includes("mx") || !own || !underDomain(imap.host, own) || !underDomain(smtp.host, own)) return null;
   }
   return { imap, smtp, sieve: null, carddav: null, auth: { mech: ["PLAIN", "LOGIN"] }, discovered: { domain, source } };
 }

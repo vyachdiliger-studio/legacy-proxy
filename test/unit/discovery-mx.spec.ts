@@ -187,6 +187,18 @@ describe("discovery source mx", () => {
     expect(storedDiscoveredProvider("example.org", json.replace('"mx"', '"guess"'), { sources: ["mx"], allowedHosts: [] })).toBeNull();
     const elsewhere = json.replaceAll("example.org", "beget.com").replace('"domain":"beget.com"', '"domain":"example.org"');
     expect(storedDiscoveredProvider("example.org", elsewhere, { sources: ["mx"], allowedHosts: [] })).toBeNull();
+    const idn = json.replaceAll("example.org", "xn--e1afmkfd.org").replace('"domain":"xn--e1afmkfd.org"', '"domain":"пример.org"');
+    expect(storedDiscoveredProvider("пример.org", idn, { sources: ["mx"], allowedHosts: [] })).not.toBeNull();
+  });
+
+  it("waits for a slower source until the time is up when mx finds nothing", async () => {
+    const { d } = deps([]);
+    d.fetchText = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      return `<clientConfig><emailProvider id="x"><incomingServer type="imap"><hostname>imap.example.org</hostname><port>993</port><socketType>SSL</socketType></incomingServer><outgoingServer type="smtp"><hostname>smtp.example.org</hostname><port>465</port><socketType>SSL</socketType></outgoingServer></emailProvider></clientConfig>`;
+    };
+    const p = await new ProviderDiscovery({ sources: ["autoconfig", "mx"], allowedHosts: [] }, d, { totalTimeoutMs: 1500 }).discover("example.org");
+    expect(p?.discovered?.source).toBe("autoconfig");
   });
 
   it("takes the mx answer when a slower source would use up the time", async () => {
