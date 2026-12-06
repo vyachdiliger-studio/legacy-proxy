@@ -1,12 +1,14 @@
-// A domain's provider from its MX records: providers.json `mxDomains`, and
-// discovery's `mx` source guessing host names checked by a TLS handshake.
-// DNS and TLS are replaced by recorders: nothing here reaches the network.
+// A domain's provider from its MX records (providers.json `mxDomains`), and
+// discovery's `mx` source guessing names below the email domain, checked by a
+// TLS handshake. DNS is replaced by recorders; the TLS probe meets local
+// sockets only.
 
+import net from "node:net";
 import { describe, expect, it } from "vitest";
 import {
   ProviderDiscovery,
-  guessBases,
   mxGuessOffer,
+  probeTls,
   storedDiscoveredProvider,
   type DiscoveryDeps,
 } from "../../src/auth/discovery.js";
@@ -34,6 +36,8 @@ describe("MX records", () => {
       { exchange: "mx1.beget.com", priority: 30 },
     ];
     expect(orderMx(records)).toEqual(["mx1.beget.com", "mx2.beget.com"]);
+    const tie = [{ exchange: "b.example.net", priority: 5 }, { exchange: "a.example.net", priority: 5 }];
+    expect(orderMx(tie)).toEqual(orderMx([...tie].reverse()));
   });
 
   it("are looked up once per domain while cached; a failed lookup gives none", async () => {
@@ -95,11 +99,18 @@ describe("resolveLoginProvider with mxDomains", () => {
     expect(discovered).toBe(1);
   });
 
-  it("needs a list of domain names", () => {
+  it("needs a list of domain names, and TLS to a public host", () => {
     expect(() => validateProviders({ x: entry("x.net", { mxDomains: ["hoster.net"] }) })).not.toThrow();
-    for (const bad of [["net"], ["10.0.0.1x y"], "hoster.net", [3]]) {
+    for (const bad of [["net"], ["10.0.0.1"], ["a b.net"], "hoster.net", [3]]) {
       expect(() => validateProviders({ x: entry("x.net", { mxDomains: bad as unknown as string[] }) })).toThrow(/mxDomains/);
     }
+    const plain = entry("x.net", { mxDomains: ["hoster.net"] });
+    plain.imap = { host: "imap.x.net", port: 143, secure: false, allowPlaintext: true };
+    expect(() => validateProviders({ x: plain })).toThrow(/must use TLS to a public host/);
+    const local = entry("x.net", { mxDomains: ["hoster.net"] });
+    local.smtp = { host: "127.0.0.1", port: 465, secure: true };
+    expect(() => validateProviders({ x: local })).toThrow(/must use TLS to a public host/);
+    expect(() => validateProviders({ x: null as unknown as ProviderConfig })).toThrow(/must be an object/);
   });
 });
 
@@ -108,14 +119,11 @@ describe("discovery source mx", () => {
     expect(parseDiscovery("mx,autoconfig,srv")).toEqual(["autoconfig", "srv", "mx"]);
   });
 
-  it("guesses below a mail exchanger's domain only when its name says it is one", () => {
-    expect(guessBases("dvgames.ru", ["mx1.beget.com", "mx2.beget.com"])).toEqual(["beget.com", "dvgames.ru"]);
-    expect(guessBases("example.co.uk", ["example.co.uk", "mail.example.co.uk"])).toEqual(["example.co.uk"]);
-    expect(guessBases("shop.example", ["server7.hosting.example"])).toEqual(["shop.example"]);
-    expect(guessBases("a.org", ["mx.co"])).toEqual(["a.org"]);
-    const offer = mxGuessOffer("dvgames.ru", ["mx1.beget.com"]);
-    expect(offer.imap.map((c) => `${c.host}:${c.port}`)).toEqual(["imap.beget.com:993", "mail.beget.com:993", "imap.dvgames.ru:993", "mail.dvgames.ru:993"]);
-    expect(offer.smtp.map((c) => `${c.host}:${c.port}`)).toEqual(["smtp.beget.com:465", "mail.beget.com:465", "smtp.dvgames.ru:465", "mail.dvgames.ru:465"]);
+  it("guesses below the email domain only, never below another domain", () => {
+    const offer = mxGuessOffer("dvgames.ru");
+    expect(offer.imap.map((c) => `${c.host}:${c.port}`)).toEqual(["imap.dvgames.ru:993", "mail.dvgames.ru:993"]);
+    expect(offer.smtp.map((c) => `${c.host}:${c.port}`)).toEqual(["smtp.dvgames.ru:465", "mail.dvgames.ru:465"]);
+    expect(offer.imap.every((c) => c.secure && !c.starttls)).toBe(true);
     expect(offer.probe).toBe(true);
   });
 
@@ -129,7 +137,6 @@ describe("discovery source mx", () => {
       fetchText: async () => {
         throw new Error("answered 404");
       },
-      mxHosts: async () => ["mx1.beget.com", "mx2.beget.com"],
       probeTls: async (host, address, port) => {
         probed.push(`${host}@${address}:${port}`);
         if (!tlsHosts.includes(host)) throw new Error(`${host}: no TLS answer`);
@@ -140,39 +147,70 @@ describe("discovery source mx", () => {
   }
 
   it("takes the guessed servers that answer TLS with a valid certificate", async () => {
-    const { d, probed } = deps(["imap.beget.com", "smtp.beget.com", "mail.dvgames.ru"]);
-    const p = await new ProviderDiscovery({ sources: ["autoconfig", "srv", "mx"], allowedHosts: [] }, d).discover("dvgames.ru");
+    const { d, probed } = deps(["mail.example.org", "smtp.example.org"]);
+    const p = await new ProviderDiscovery({ sources: ["autoconfig", "srv", "mx"], allowedHosts: [] }, d).discover("example.org");
     expect(p).toEqual({
-      imap: { host: "imap.beget.com", port: 993, secure: true, starttls: false },
-      smtp: { host: "smtp.beget.com", port: 465, secure: true, starttls: false },
+      imap: { host: "mail.example.org", port: 993, secure: true, starttls: false },
+      smtp: { host: "smtp.example.org", port: 465, secure: true, starttls: false },
       sieve: null,
       carddav: null,
       auth: { mech: ["PLAIN", "LOGIN"] },
-      discovered: { domain: "dvgames.ru", source: "mx" },
+      discovered: { domain: "example.org", source: "mx" },
     });
-    expect(probed).toContain(`imap.beget.com@${PUBLIC}:993`);
+    expect(probed).toContain(`imap.example.org@${PUBLIC}:993`);
   });
 
   it("finds nothing when no guess answers TLS, and never probes a private address", async () => {
     const none = deps([]);
-    expect(await new ProviderDiscovery({ sources: ["mx"], allowedHosts: [] }, none.d).discover("dvgames.ru")).toBeNull();
-    const priv = deps(["imap.beget.com", "smtp.beget.com"], { "imap.beget.com": ["10.0.0.5"], "smtp.beget.com": ["10.0.0.6"] });
-    expect(await new ProviderDiscovery({ sources: ["mx"], allowedHosts: [] }, priv.d).discover("dvgames.ru")).toBeNull();
-    expect(priv.probed.some((p) => p.startsWith("imap.beget.com") || p.startsWith("smtp.beget.com"))).toBe(false);
+    expect(await new ProviderDiscovery({ sources: ["mx"], allowedHosts: [] }, none.d).discover("example.org")).toBeNull();
+    const priv = deps(["imap.example.org", "smtp.example.org"], { "imap.example.org": ["10.0.0.5"], "smtp.example.org": ["10.0.0.6"] });
+    expect(await new ProviderDiscovery({ sources: ["mx"], allowedHosts: [] }, priv.d).discover("example.org")).toBeNull();
+    expect(priv.probed.some((p) => p.startsWith("imap.example.org") || p.startsWith("smtp.example.org"))).toBe(false);
   });
 
   it("keeps to DISCOVERY_ALLOWED_HOSTS", async () => {
-    const { d } = deps(["imap.beget.com", "smtp.beget.com"]);
-    expect(await new ProviderDiscovery({ sources: ["mx"], allowedHosts: ["example.net"] }, d).discover("dvgames.ru")).toBeNull();
+    const { d } = deps(["imap.example.org", "smtp.example.org"]);
+    expect(await new ProviderDiscovery({ sources: ["mx"], allowedHosts: ["example.net"] }, d).discover("example.org")).toBeNull();
   });
 
-  it("is kept like the other sources", () => {
+  it("is kept like the other sources, and used only while mx is on", () => {
     const json = JSON.stringify({
-      imap: { host: "imap.beget.com", port: 993, secure: true, starttls: false },
-      smtp: { host: "smtp.beget.com", port: 465, secure: true, starttls: false },
-      discovered: { domain: "dvgames.ru", source: "mx" },
+      imap: { host: "imap.example.org", port: 993, secure: true, starttls: false },
+      smtp: { host: "smtp.example.org", port: 465, secure: true, starttls: false },
+      discovered: { domain: "example.org", source: "mx" },
     });
-    expect(storedDiscoveredProvider("dvgames.ru", json, { sources: ["mx"], allowedHosts: [] })?.discovered?.source).toBe("mx");
-    expect(storedDiscoveredProvider("dvgames.ru", json.replace('"mx"', '"guess"'), { sources: ["mx"], allowedHosts: [] })).toBeNull();
+    expect(storedDiscoveredProvider("example.org", json, { sources: ["mx"], allowedHosts: [] })?.discovered?.source).toBe("mx");
+    expect(storedDiscoveredProvider("example.org", json, { sources: ["autoconfig"], allowedHosts: [] })).toBeNull();
+    expect(storedDiscoveredProvider("example.org", json.replace('"mx"', '"guess"'), { sources: ["mx"], allowedHosts: [] })).toBeNull();
+  });
+
+  async function peer(onConnection: (s: net.Socket) => void): Promise<{ port: number; close: () => Promise<void> }> {
+    const sockets: net.Socket[] = [];
+    const server = net.createServer((s) => {
+      sockets.push(s);
+      onConnection(s);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return {
+      port: (server.address() as net.AddressInfo).port,
+      close: () => {
+        sockets.forEach((s) => s.destroy());
+        return new Promise((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  it("probe: a peer that says nothing is given up at the deadline", async () => {
+    const quiet = await peer(() => {});
+    const started = Date.now();
+    await expect(probeTls("imap.example.org", "127.0.0.1", quiet.port, 300)).rejects.toThrow(/no TLS answer/);
+    expect(Date.now() - started).toBeLessThan(2000);
+    await quiet.close();
+  });
+
+  it("probe: a peer that is not TLS is refused", async () => {
+    const plain = await peer((s) => s.end("* OK IMAP ready\r\n"));
+    await expect(probeTls("imap.example.org", "127.0.0.1", plain.port, 2000)).rejects.toThrow(/imap\.example\.org/);
+    await plain.close();
   });
 });

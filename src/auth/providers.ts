@@ -1,6 +1,6 @@
 import net from "node:net";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
-import { providerForMx } from "./mx.js";
+import { mxDomain, providerForMx } from "./mx.js";
 
 export type ProviderService = "imap" | "smtp" | "sieve" | "carddav";
 
@@ -103,15 +103,23 @@ export function validateProviders(providers: Record<string, ProviderConfig>): vo
       problems.push(`provider "${name}": names starting with "${DISCOVERED_PREFIX}" are kept for discovered providers`);
       continue;
     }
-    if (!raw || typeof raw !== "object") continue;
+    if (!raw || typeof raw !== "object") {
+      problems.push(`provider "${name}": must be an object`);
+      continue;
+    }
     const mx = (raw as { mxDomains?: unknown }).mxDomains;
-    if (
-      mx !== undefined &&
-      !(Array.isArray(mx) && mx.every((d) => typeof d === "string" && MX_DOMAIN.test(d.trim().toLowerCase().replace(/\.$/, ""))))
-    ) {
+    if (mx !== undefined && !(Array.isArray(mx) && mx.every((d) => typeof d === "string" && mxDomain(d) !== null))) {
       problems.push(`provider "${name}": mxDomains must be a list of domain names such as "hoster.net"`);
     }
     const p = interpolate(raw);
+    // Any domain pointing its MX at the hoster reaches this provider: only over verified TLS to the hoster.
+    if (Array.isArray(mx) && mx.length) {
+      for (const [service, entry] of [["imap", p.imap], ["smtp", p.smtp], ["sieve", p.sieve], ["carddav", p.carddav]] as const) {
+        if (entry && (entry.allowPlaintext || isLoopbackHost(entry.host) || !(transportOf(service, entry).secure || transportOf(service, entry).starttls))) {
+          problems.push(`provider "${name}", ${service}: a provider with mxDomains must use TLS to a public host`);
+        }
+      }
+    }
     const entries: [ProviderService, TransportEntry | null | undefined][] = [
       ["imap", p.imap],
       ["smtp", p.smtp],
@@ -134,9 +142,6 @@ export function validateProviders(providers: Record<string, ProviderConfig>): vo
   }
   if (problems.length) throw new Error(`providers file: ${problems.join("; ")}`);
 }
-
-/** A domain name with at least two labels: an entry of `mxDomains`. */
-const MX_DOMAIN = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 /** Account kinds of discovered providers start with this, followed by the email domain. */
 export const DISCOVERED_PREFIX = "discovered:";

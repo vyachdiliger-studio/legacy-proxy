@@ -1,11 +1,8 @@
-// MX records of email domains. Two users:
-//
-// - providers.json `mxDomains`: a provider serves every email domain whose
-//   mail exchangers are under one of its domains (a hoster's customers on
-//   their own domains: `mxDomains: ["hoster.net"]` takes every domain with MX
-//   `mx1.hoster.net`), without listing each domain.
-// - discovery's `mx` source (auth/discovery.ts): IMAP and SMTP host names
-//   guessed from the mail exchangers' domain, checked by a TLS handshake.
+// MX records of email domains, for providers.json `mxDomains`: a provider
+// serves every email domain whose mail exchangers are under one of its
+// domains (a hoster's customers on their own domains: `mxDomains:
+// ["hoster.net"]` takes every domain with MX `mx1.hoster.net`), without
+// listing each domain. The operator names the hoster; nothing is guessed.
 //
 // Answers are cached per domain, and lookups for one domain running at the
 // same time share one query. A domain without MX records, or one whose lookup
@@ -33,10 +30,14 @@ export const MX_DEFAULTS: MxOptions = {
   timeoutMs: 3_000,
 };
 
-/** The exchanges of `records`, lowest preference value first, as plain host names; the null MX (".") is left out. */
+/**
+ * The exchanges of `records`, lowest preference value first and by name
+ * within one preference (DNS answers come in any order), as plain host names;
+ * the null MX (".") is left out.
+ */
 export function orderMx(records: MxRecord[]): string[] {
   const hosts = [...records]
-    .sort((a, b) => a.priority - b.priority)
+    .sort((a, b) => a.priority - b.priority || a.exchange.toLowerCase().localeCompare(b.exchange.toLowerCase()))
     .map((r) => plainHostName(r.exchange))
     .filter((h): h is string => h !== null);
   return [...new Set(hosts)];
@@ -55,12 +56,13 @@ export function underDomain(host: string, suffix: string): boolean {
 
 /**
  * The provider whose `mxDomains` take the first of `hosts` (lowest preference
- * first) any provider takes, or undefined.
+ * first) any provider takes, or undefined. Providers are tried in the order of
+ * providers.json.
  */
 export function providerForMx(providers: Record<string, ProviderConfig>, hosts: string[]): string | undefined {
   for (const host of hosts) {
     for (const [name, p] of Object.entries(providers)) {
-      if (p.mxDomains?.some((d) => underDomain(host, d.trim().toLowerCase().replace(/\.$/, "")))) return name;
+      if (p?.mxDomains?.some((d) => { const m = mxDomain(d); return m !== null && underDomain(host, m); })) return name;
     }
   }
   return undefined;

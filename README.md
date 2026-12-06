@@ -492,17 +492,16 @@ The first one that gives both an IMAP and an SMTP server wins:
 2. `srv`: the RFC 6186 SRV records `_imaps._tcp` and `_imap._tcp` for IMAP,
    and `_submissions._tcp` and `_submission._tcp` for SMTP, by priority and
    weight.
-3. `mx`: guessed names, as mail clients guess them. Below the domain of each
-   mail exchanger whose first label says it is one (`mx`, `mx1`, `mx-2`,
-   `mxs`, `aspmx`, `mail`, `smtp`, `in`, `inbound`: `mx1.hoster.net` gives
-   `hoster.net`), then below the email domain itself, it tries `imap.` and
-   `mail.` on port 993 and `smtp.` and `mail.` on port 465, implicit TLS only.
-   A guess is taken only when it answers a TLS handshake with a certificate
-   valid for its name (3 seconds each, all at once); the first in that order
-   wins. Without a public suffix list an exchanger such as `example.co.uk` is
-   never cut to `co.uk`. It starts together with the other sources, so a slow
-   autoconfig host doesn't use up the time, but it is taken only when they
-   found nothing.
+3. `mx`: guessed names below the email domain: `imap.` and `mail.` on port
+   993, `smtp.` and `mail.` on port 465, implicit TLS only. A guess is taken
+   only when it answers a TLS handshake with a certificate valid for its name
+   (3 seconds each, all at once); the first in that order wins. Names below
+   any other domain, such as the domain of the mail exchangers, are never
+   guessed: a sibling name there can belong to someone else. A hoster whose
+   customers' domains send their mail to its exchangers is named with
+   `mxDomains` (see [Provider selection](#provider-selection)). It starts
+   together with the other sources but is taken only when they found
+   nothing, and its kept providers are used only while `mx` is on.
 
 Discovery runs before `DEFAULT_PROVIDER`, because `DEFAULT_PROVIDER` is
 `generic` unless set, so a default nearly always exists. A domain that is
