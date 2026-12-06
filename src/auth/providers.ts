@@ -1,5 +1,6 @@
 import net from "node:net";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
+import { providerForMx } from "./mx.js";
 
 export type ProviderService = "imap" | "smtp" | "sieve" | "carddav";
 
@@ -103,6 +104,13 @@ export function validateProviders(providers: Record<string, ProviderConfig>): vo
       continue;
     }
     if (!raw || typeof raw !== "object") continue;
+    const mx = (raw as { mxDomains?: unknown }).mxDomains;
+    if (
+      mx !== undefined &&
+      !(Array.isArray(mx) && mx.every((d) => typeof d === "string" && MX_DOMAIN.test(d.trim().toLowerCase().replace(/\.$/, ""))))
+    ) {
+      problems.push(`provider "${name}": mxDomains must be a list of domain names such as "hoster.net"`);
+    }
     const p = interpolate(raw);
     const entries: [ProviderService, TransportEntry | null | undefined][] = [
       ["imap", p.imap],
@@ -126,6 +134,9 @@ export function validateProviders(providers: Record<string, ProviderConfig>): vo
   }
   if (problems.length) throw new Error(`providers file: ${problems.join("; ")}`);
 }
+
+/** A domain name with at least two labels: an entry of `mxDomains`. */
+const MX_DOMAIN = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 /** Account kinds of discovered providers start with this, followed by the email domain. */
 export const DISCOVERED_PREFIX = "discovered:";
@@ -192,7 +203,9 @@ export interface LoginProvider {
 /**
  * The provider a login uses, or null when there is none. Resolution order:
  *   1. an explicit provider supplied by the client (`/api/login` body),
- *   2. the provider in providers.json claiming the email domain,
+ *   2. the provider in providers.json claiming the email domain, by its
+ *      `domains`, else (`mxHosts` given) by the domain's mail exchangers and
+ *      its `mxDomains`,
  *   3. with discovery on (`discover` given): the servers discovery finds for
  *      the domain, else the ones it found before and a login proved
  *      (`cfg.discovered`),
@@ -205,6 +218,7 @@ export async function resolveLoginProvider(
   cfg: AppConfig,
   opts: { explicit?: string; username?: string },
   discover?: (domain: string) => Promise<ProviderConfig | null>,
+  mxHosts?: (domain: string) => Promise<string[]>,
 ): Promise<LoginProvider | null> {
   const configured = (name: string): LoginProvider | null =>
     Object.hasOwn(cfg.providers, name) ? { name, provider: resolveProvider(cfg, name) } : null;
@@ -212,6 +226,10 @@ export async function resolveLoginProvider(
   const byDomain = providerForEmail(cfg, opts.username);
   if (byDomain) return configured(byDomain);
   const domain = emailDomain(opts.username);
+  if (mxHosts && domain) {
+    const byMx = providerForMx(cfg.providers, await mxHosts(domain));
+    if (byMx) return configured(byMx);
+  }
   if (discover && domain) {
     const found = await discover(domain);
     if (found) return { name: discoveredKind(domain), provider: found };

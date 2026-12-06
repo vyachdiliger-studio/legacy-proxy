@@ -12,6 +12,14 @@ export interface ProviderConfig {
    * client having to name the provider explicitly.
    */
   domains?: string[];
+  /**
+   * Domains of this provider's mail exchangers: an email domain that is not
+   * in any `domains` list and whose MX records name a host equal to or below
+   * one of these is served by this provider (auth/mx.ts). For a hoster whose
+   * customers bring their own domains: `["hoster.net"]` takes every domain
+   * with MX `mx1.hoster.net`. Independent of DISCOVERY.
+   */
+  mxDomains?: string[];
   // `secure`: implicit TLS. `starttls`: plain connection that must be upgraded
   // before credentials are sent. A connection with neither is refused unless
   // the host is loopback or `allowPlaintext` is true (see auth/providers.ts).
@@ -45,7 +53,7 @@ export interface ProviderConfig {
 }
 
 /** Where discovery looks for a domain's mail servers, always in this order. */
-export const DISCOVERY_SOURCES = ["autoconfig", "srv"] as const;
+export const DISCOVERY_SOURCES = ["autoconfig", "srv", "mx"] as const;
 export type DiscoverySource = (typeof DISCOVERY_SOURCES)[number];
 
 export interface DiscoveryConfig {
@@ -248,9 +256,9 @@ function coversEverything(ranges: AddressRange[], family: 4 | 6): boolean {
 /**
  * `DISCOVERY`: the sources the proxy may ask for the mail servers of an email
  * domain that providers.json does not list, as a comma-separated list of
- * `autoconfig` and `srv`. Unset, empty, `off`, `false`, `no`, `0` or `none`
- * turns discovery off. The sources are always tried autoconfig first, whatever
- * order the list has. Any other value stops the start.
+ * `autoconfig`, `srv` and `mx`. Unset, empty, `off`, `false`, `no`, `0` or
+ * `none` turns discovery off. The sources are always tried in that order,
+ * whatever order the list has. Any other value stops the start.
  */
 export function parseDiscovery(value: string | undefined): DiscoverySource[] {
   const raw = value ?? "";

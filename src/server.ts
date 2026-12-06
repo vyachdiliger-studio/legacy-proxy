@@ -11,6 +11,7 @@ import { Store } from "./state/store.js";
 import { ImapPool } from "./imap/pool.js";
 import { emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider } from "./auth/providers.js";
 import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
+import { MxLookup } from "./auth/mx.js";
 import { sealCredentials, openCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
 import {
   credentialTag,
@@ -51,7 +52,13 @@ const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
 // Mail servers of email domains providers.json does not list, when DISCOVERY
 // is set. Those a login proved were kept in the database and serve their
 // accounts again after a restart.
-const discovery = new ProviderDiscovery(cfg.discovery ?? { sources: [], allowedHosts: [] });
+// MX records, for providers with `mxDomains` and for discovery's `mx` source:
+// one cache for both.
+const mx = new MxLookup();
+const mxProviders = Object.values(cfg.providers).some((p) => p.mxDomains?.length);
+const discovery = new ProviderDiscovery(cfg.discovery ?? { sources: [], allowedHosts: [] }, {
+  mxHosts: (domain) => mx.hosts(domain),
+});
 if (discovery.enabled) loadDiscoveredProviders();
 const pool = new ImapPool(cfg, store);
 const hub = new EventSourceHub();
@@ -199,6 +206,7 @@ async function loginProvider(username: string, explicit?: string): Promise<Login
     cfg,
     { explicit, username },
     discovery.enabled ? (domain) => discovery.discover(domain) : undefined,
+    mxProviders ? (domain) => mx.hosts(domain) : undefined,
   );
   if (!found) {
     log.warn(

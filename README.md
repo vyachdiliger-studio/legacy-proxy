@@ -425,6 +425,8 @@ Every login resolves to exactly one provider, in this order:
 2. the provider in `providers.json` whose `domains` list contains the
    username's email domain (case-insensitive). This mirrors RFC 8620 §2.2,
    which uses the email domain as the routing key for service autodiscovery;
+   then the provider whose `mxDomains` take the domain's mail exchangers
+   (see below);
 3. with [discovery](#discovery) turned on, the mail servers the domain
    publishes itself;
 4. `DEFAULT_PROVIDER` otherwise.
@@ -444,6 +446,25 @@ Give each provider a `domains` array to enable step 2:
 }
 ```
 
+A hoster whose customers bring their own domains can't list them all. Give
+its provider `mxDomains` instead: a domain that no `domains` list names is
+served by it when one of the domain's MX records names a host equal to or
+below one of these. The most preferred exchanger that any provider takes
+decides. This works with discovery off, and the accounts are stored under the
+provider's own key, with its ManageSieve and CardDAV:
+
+```json
+{
+  "beget":  { "mxDomains": ["beget.com"],  "imap": { "host": "imap.beget.com", ... }, ... },
+  "yandex": { "domains": ["yandex.ru"], "mxDomains": ["yandex.net"], "imap": { ... }, ... }
+}
+```
+
+MX answers are cached per domain (an hour, 5 minutes for none), and a lookup
+times out after 3 seconds. Point `mxDomains` only at a hoster whose servers
+serve every domain that sends its mail there: a domain's owner decides where
+its MX points.
+
 See `providers.two-servers.example.json` for a full two-provider catalogue.
 If two backends share one email domain, that domain can only map to a single
 provider. Use the explicit `/api/login` `provider` field for the exception.
@@ -456,7 +477,7 @@ hoster can sign in without the operator adding every domain. It is off by
 default. Turn it on with `DISCOVERY`:
 
 ```bash
-DISCOVERY=autoconfig,srv
+DISCOVERY=autoconfig,srv,mx
 # optional: only use mail servers under these domains
 DISCOVERY_ALLOWED_HOSTS=hoster.net,mail.example.org
 ```
@@ -471,6 +492,17 @@ The first one that gives both an IMAP and an SMTP server wins:
 2. `srv`: the RFC 6186 SRV records `_imaps._tcp` and `_imap._tcp` for IMAP,
    and `_submissions._tcp` and `_submission._tcp` for SMTP, by priority and
    weight.
+3. `mx`: guessed names, as mail clients guess them. Below the domain of each
+   mail exchanger whose first label says it is one (`mx`, `mx1`, `mx-2`,
+   `mxs`, `aspmx`, `mail`, `smtp`, `in`, `inbound`: `mx1.hoster.net` gives
+   `hoster.net`), then below the email domain itself, it tries `imap.` and
+   `mail.` on port 993 and `smtp.` and `mail.` on port 465, implicit TLS only.
+   A guess is taken only when it answers a TLS handshake with a certificate
+   valid for its name (3 seconds each, all at once); the first in that order
+   wins. Without a public suffix list an exchanger such as `example.co.uk` is
+   never cut to `co.uk`. It starts together with the other sources, so a slow
+   autoconfig host doesn't use up the time, but it is taken only when they
+   found nothing.
 
 Discovery runs before `DEFAULT_PROVIDER`, because `DEFAULT_PROVIDER` is
 `generic` unless set, so a default nearly always exists. A domain that is
@@ -947,7 +979,7 @@ network and needs no published port at all. Publish it on all interfaces
 | `SESSION_HMAC_KEY`         | required                           | base64 of 32 bytes; HMAC-SHA-256 over session tokens |
 | `DEFAULT_PROVIDER`         | `generic`                          | provider key when `/api/login` omits one             |
 | `PROVIDERS_FILE`           | `/etc/legacy-proxy/providers.json` | provider catalogue                                   |
-| `DISCOVERY`                | unset (off)                        | `autoconfig`, `srv` or both; see [Discovery](#discovery) |
+| `DISCOVERY`                | unset (off)                        | `autoconfig`, `srv`, `mx`, comma-separated; see [Discovery](#discovery) |
 | `DISCOVERY_ALLOWED_HOSTS`  | unset (every public host)          | host names discovered mail servers must be under     |
 | `LOG_LEVEL`                | `info`                             | pino level                                           |
 | `MAX_CONCURRENT_REQUESTS`  | `10`                               | per account, advertised and enforced (see below)     |

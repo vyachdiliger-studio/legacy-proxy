@@ -48,6 +48,10 @@ function deps(world: World, clock = { now: 1_000_000 }) {
       if (body === undefined) throw new Error("answered 404");
       return body;
     },
+    mxHosts: async () => [],
+    probeTls: async () => {
+      throw new Error("no TLS answer");
+    },
     now: () => clock.now,
   };
   return { d, calls, clock };

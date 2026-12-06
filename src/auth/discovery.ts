@@ -15,14 +15,20 @@
 //   (imap/client.ts, smtp/submit.ts), with the host name kept for TLS.
 // - Answers, found or not, are cached per domain for a while, and lookups
 //   for one domain running at the same time share one discovery.
+// - The `mx` source guesses host names (imap., smtp. and mail. below the
+//   email domain, and below the domain of a mail exchanger whose name looks
+//   like one, e.g. mx1.hoster.net) and takes a guess only when it answers a
+//   TLS handshake with a certificate valid for that name.
 
 import dns from "node:dns/promises";
 import https from "node:https";
+import tls from "node:tls";
 import { domainToASCII } from "node:url";
 import type { TransportEntry } from "./providers.js";
-import { plainHostName, type DiscoveryConfig, type DiscoverySource, type ProviderConfig } from "../util/config.js";
+import { DISCOVERY_SOURCES, plainHostName, type DiscoveryConfig, type DiscoverySource, type ProviderConfig } from "../util/config.js";
 import { isPrivateAddress, pinnedLookup } from "../util/pushTarget.js";
 import { log } from "../util/log.js";
+import { MxLookup } from "./mx.js";
 
 /** Why a discovered host or file was not used. The message names hosts, never a user. */
 export class DiscoveryRefusal extends Error {
@@ -43,6 +49,10 @@ export interface DiscoveryDeps {
   resolveSrv: (name: string) => Promise<SrvRecord[]>;
   /** GET an https URL; the text of a 200 answer, or a thrown error. */
   fetchText: (url: string) => Promise<string>;
+  /** The mail exchangers of a domain, lowest preference value first (auth/mx.ts). */
+  mxHosts: (domain: string) => Promise<string[]>;
+  /** Resolve when `host` answers a TLS handshake at `address`:`port` with a certificate valid for `host`. */
+  probeTls: (host: string, address: string, port: number) => Promise<void>;
   now: () => number;
 }
 
@@ -54,6 +64,8 @@ export interface DiscoveryOptions {
   totalTimeoutMs: number;
   dnsTimeoutMs: number;
   fetchTimeoutMs: number;
+  /** Time for the TLS handshake with one guessed host (`mx` source). */
+  probeTimeoutMs: number;
   maxBytes: number;
 }
 
@@ -64,6 +76,7 @@ export const DISCOVERY_DEFAULTS: DiscoveryOptions = {
   totalTimeoutMs: 10_000,
   dnsTimeoutMs: 3_000,
   fetchTimeoutMs: 5_000,
+  probeTimeoutMs: 3_000,
   maxBytes: 64 * 1024,
 };
 
@@ -75,6 +88,63 @@ export interface Offer {
   imap: Candidate[];
   smtp: Candidate[];
   refused: string[];
+  /** Guessed names: each must answer a TLS handshake before it is taken. */
+  probe?: boolean;
+}
+
+/** The first label of a mail exchanger's name that says it is one: mx, mx1, mx-2, mail, smtp, aspmx, mxs, in, inbound. */
+const MX_LABEL = /^(mx|mxs|aspmx|mail|smtp|in|inbound)([-_]?\d+)?$/;
+const MAX_GUESS_BASES = 3;
+
+/**
+ * The domains `mx` guesses servers below, in order: the domain below each
+ * mail exchanger whose first label names it one (mx1.hoster.net -> hoster.net),
+ * then the email domain itself. Without a public suffix list a name such as
+ * example.co.uk is never cut to co.uk: a label that does not look like a mail
+ * exchanger's is not dropped.
+ */
+export function guessBases(domain: string, mxHosts: string[]): string[] {
+  const bases: string[] = [];
+  for (const host of mxHosts) {
+    const dot = host.indexOf(".");
+    const parent = host.slice(dot + 1);
+    if (dot > 0 && MX_LABEL.test(host.slice(0, dot)) && parent.includes(".")) bases.push(parent);
+  }
+  bases.push(domain);
+  return [...new Set(bases)].slice(0, MAX_GUESS_BASES);
+}
+
+/** The guessed servers of `domain`: imap./mail. on 993 and smtp./mail. on 465 below each base, all with implicit TLS. */
+export function mxGuessOffer(domain: string, mxHosts: string[]): Offer {
+  const bases = guessBases(domain, mxHosts);
+  const entry = (host: string, port: number): Candidate => ({ host, port, secure: true, starttls: false });
+  return {
+    imap: bases.flatMap((b) => [`imap.${b}`, `mail.${b}`]).map((h) => entry(h, 993)),
+    smtp: bases.flatMap((b) => [`smtp.${b}`, `mail.${b}`]).map((h) => entry(h, 465)),
+    refused: [],
+    probe: true,
+  };
+}
+
+/**
+ * A TLS handshake with `host` at `address`:`port`, the certificate verified
+ * against `host`; the connection is closed right after. Rejects with a
+ * DiscoveryRefusal when it fails or takes longer than `timeoutMs`.
+ */
+export function probeTls(host: string, address: string, port: number, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({ host: address, port, servername: host });
+    const fail = (why: string) => {
+      socket.destroy();
+      reject(new DiscoveryRefusal(`${host}:${port}: ${why}`));
+    };
+    socket.setTimeout(timeoutMs, () => fail("no TLS answer"));
+    socket.once("secureConnect", () => {
+      socket.destroy();
+      resolve();
+    });
+    socket.once("error", (e) => fail(e.message));
+  });
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
@@ -318,6 +388,7 @@ export class ProviderDiscovery {
     this.opts = { ...DISCOVERY_DEFAULTS, ...opts };
     const lookup = deps.lookup ?? defaultLookup;
     const resolver = new dns.Resolver({ timeout: this.opts.dnsTimeoutMs, tries: 2 });
+    const mx = deps.mxHosts ? undefined : new MxLookup({}, { timeoutMs: this.opts.dnsTimeoutMs });
     this.deps = {
       lookup,
       resolveSrv: deps.resolveSrv ?? ((name) => resolver.resolveSrv(name)),
@@ -330,6 +401,8 @@ export class ProviderDiscovery {
             dnsTimeoutMs: this.opts.dnsTimeoutMs,
             maxBytes: this.opts.maxBytes,
           })),
+      mxHosts: deps.mxHosts ?? ((domain) => mx!.hosts(domain)),
+      probeTls: deps.probeTls ?? ((host, address, port) => probeTls(host, address, port, this.opts.probeTimeoutMs)),
       now: deps.now ?? Date.now,
     };
   }
@@ -392,26 +465,46 @@ export class ProviderDiscovery {
       return null;
     }
     const reasons: string[] = [];
+    // The mx source waits on DNS and TLS handshakes rather than on the domain's
+    // web server: it starts at once, next to the others, so a slow autoconfig
+    // host does not use up the whole time. The sources still win in order.
+    const mxReasons: string[] = [];
+    const early = this.config.sources.includes("mx")
+      ? this.tryOffers(domain, "mx", name, mxReasons).catch(() => null)
+      : null;
     for (const source of this.config.sources) {
-      for (const offer of this.offers(source, name)) {
-        let o: Offer;
-        try {
-          o = await offer;
-        } catch (e) {
-          reasons.push(`${source}: ${(e as Error).message}`);
-          continue;
-        }
-        reasons.push(...o.refused);
-        const imap = await this.pick(o.imap, reasons);
-        const smtp = imap ? await this.pick(o.smtp, reasons) : null;
-        if (imap && smtp) {
-          log.info({ domain, source, imap: `${imap.host}:${imap.port}`, smtp: `${smtp.host}:${smtp.port}` }, "discovery found mail servers");
-          return { imap, smtp, sieve: null, carddav: null, auth: { mech: ["PLAIN", "LOGIN"] }, discovered: { domain, source } };
-        }
-        if (o.imap.length || o.smtp.length) reasons.push(`${source}: no usable ${imap ? "smtp" : "imap"} server`);
-      }
+      if (source === "mx") continue;
+      const found = await this.tryOffers(domain, source, name, reasons);
+      if (found) return found;
+    }
+    if (early) {
+      const found = await early;
+      reasons.push(...mxReasons);
+      if (found) return found;
     }
     log.info({ domain, reasons }, "discovery found no usable mail servers");
+    return null;
+  }
+
+  /** The provider the first usable offer of `source` gives, or null; why the others were not used goes to `reasons`. */
+  private async tryOffers(domain: string, source: DiscoverySource, name: string, reasons: string[]): Promise<ProviderConfig | null> {
+    for (const offer of this.offers(source, name)) {
+      let o: Offer;
+      try {
+        o = await offer;
+      } catch (e) {
+        reasons.push(`${source}: ${(e as Error).message}`);
+        continue;
+      }
+      reasons.push(...o.refused);
+      const imap = await this.pick(o.imap, reasons, o.probe);
+      const smtp = imap ? await this.pick(o.smtp, reasons, o.probe) : null;
+      if (imap && smtp) {
+        log.info({ domain, source, imap: `${imap.host}:${imap.port}`, smtp: `${smtp.host}:${smtp.port}` }, "discovery found mail servers");
+        return { imap, smtp, sieve: null, carddav: null, auth: { mech: ["PLAIN", "LOGIN"] }, discovered: { domain, source } };
+      }
+      if (o.imap.length || o.smtp.length) reasons.push(`${source}: no usable ${imap ? "smtp" : "imap"} server`);
+    }
     return null;
   }
 
@@ -424,13 +517,39 @@ export class ProviderDiscovery {
       ]) {
         yield this.deps.fetchText(url).then((xml) => parseAutoconfig(xml, domain));
       }
-    } else {
+    } else if (source === "srv") {
       yield srvOffer(domain, this.deps.resolveSrv);
+    } else {
+      yield this.deps.mxHosts(domain).then((hosts) => mxGuessOffer(domain, hosts));
     }
   }
 
-  /** The first candidate whose host is allowed and resolves to public addresses only. */
-  private async pick(candidates: Candidate[], reasons: string[]): Promise<Candidate | null> {
+  /**
+   * The first candidate whose host is allowed and resolves to public addresses
+   * only; with `probe`, that also answers a TLS handshake (all are tried at
+   * once, the first in order that passes is taken).
+   */
+  private async pick(candidates: Candidate[], reasons: string[], probe = false): Promise<Candidate | null> {
+    if (probe) {
+      const passed = await Promise.all(
+        candidates.map(async (c) => {
+          if (!hostAllowed(c.host, this.config.allowedHosts)) {
+            reasons.push(`${c.host}: not in DISCOVERY_ALLOWED_HOSTS`);
+            return false;
+          }
+          try {
+            const target = await resolvePublicAddress(c.host, this.deps.lookup, this.opts.dnsTimeoutMs);
+            await this.deps.probeTls(c.host, target.address, c.port);
+            return true;
+          } catch (e) {
+            reasons.push((e as Error).message);
+            return false;
+          }
+        }),
+      );
+      const first = passed.indexOf(true);
+      return first < 0 ? null : candidates[first]!;
+    }
     for (const c of candidates) {
       if (!hostAllowed(c.host, this.config.allowedHosts)) {
         reasons.push(`${c.host}: not in DISCOVERY_ALLOWED_HOSTS`);
@@ -472,8 +591,8 @@ export function storedDiscoveredProvider(domain: string, json: string, config: D
   };
   const imap = entry(p?.imap, "imap");
   const smtp = entry(p?.smtp, "smtp");
-  const source = p?.discovered?.source;
-  if (!imap || !smtp || (source !== "autoconfig" && source !== "srv")) return null;
+  const source = DISCOVERY_SOURCES.find((s) => s === p?.discovered?.source);
+  if (!imap || !smtp || !source) return null;
   return { imap, smtp, sieve: null, carddav: null, auth: { mech: ["PLAIN", "LOGIN"] }, discovered: { domain, source } };
 }
 
