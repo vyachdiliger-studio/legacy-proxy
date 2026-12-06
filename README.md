@@ -492,8 +492,10 @@ The first one that gives both an IMAP and an SMTP server wins:
 2. `srv`: the RFC 6186 SRV records `_imaps._tcp` and `_imap._tcp` for IMAP,
    and `_submissions._tcp` and `_submission._tcp` for SMTP, by priority and
    weight.
-3. `mx`: guessed names below the email domain: `imap.` and `mail.` on port
-   993, `smtp.` and `mail.` on port 465, implicit TLS only. A guess is taken
+3. `mx`: for a domain that runs its own mail (one of its MX records names
+   the domain or a host below it), guessed names below the email domain:
+   `imap.` and `mail.` on port 993, `smtp.` and `mail.` on port 465, implicit
+   TLS only. A guess is taken
    only when it answers a TLS handshake with a certificate valid for its name
    (3 seconds each, all at once); the first in that order wins. Names below
    any other domain, such as the domain of the mail exchangers, are never
@@ -501,7 +503,9 @@ The first one that gives both an IMAP and an SMTP server wins:
    customers' domains send their mail to its exchangers is named with
    `mxDomains` (see [Provider selection](#provider-selection)). It starts
    together with the other sources but is taken only when they found
-   nothing, and its kept providers are used only while `mx` is on.
+   nothing, or when one of them still runs a second before the time is up.
+   Its kept providers are used only while `mx` is on and only with names
+   below their domain.
 
 Discovery runs before `DEFAULT_PROVIDER`, because `DEFAULT_PROVIDER` is
 `generic` unless set, so a default nearly always exists. A domain that is

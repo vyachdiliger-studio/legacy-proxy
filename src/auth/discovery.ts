@@ -16,7 +16,9 @@
 // - Answers, found or not, are cached per domain for a while, and lookups
 //   for one domain running at the same time share one discovery.
 // - The `mx` source guesses host names below the email domain only (imap.,
-//   smtp. and mail.), never below another domain such as its mail
+//   smtp. and mail.), and only for a domain whose MX names a host below
+//   itself (it runs its own mail; a shared suffix such as a hosting
+//   platform's does not). Never below another domain such as its mail
 //   exchangers': a sibling name there can belong to someone else. A guess is
 //   taken only when it answers a TLS handshake with a certificate valid for
 //   that name. Hosters' servers are named in providers.json `mxDomains`.
@@ -29,6 +31,7 @@ import type { TransportEntry } from "./providers.js";
 import { DISCOVERY_SOURCES, plainHostName, type DiscoveryConfig, type DiscoverySource, type ProviderConfig } from "../util/config.js";
 import { isPrivateAddress, pinnedLookup } from "../util/pushTarget.js";
 import { log } from "../util/log.js";
+import { MxLookup, underDomain } from "./mx.js";
 
 /** Why a discovered host or file was not used. The message names hosts, never a user. */
 export class DiscoveryRefusal extends Error {
@@ -49,6 +52,8 @@ export interface DiscoveryDeps {
   resolveSrv: (name: string) => Promise<SrvRecord[]>;
   /** GET an https URL; the text of a 200 answer, or a thrown error. */
   fetchText: (url: string) => Promise<string>;
+  /** The mail exchangers of a domain, lowest preference value first (auth/mx.ts). */
+  mxHosts: (domain: string) => Promise<string[]>;
   /** Resolve when `host` answers a TLS handshake at `address`:`port` with a certificate valid for `host`. */
   probeTls: (host: string, address: string, port: number) => Promise<void>;
   now: () => number;
@@ -92,10 +97,14 @@ export interface Offer {
 
 /**
  * The guessed servers of `domain`: imap. and mail. on 993, smtp. and mail. on
- * 465, all with implicit TLS, below the email domain only. A domain whose
+ * 465, all with implicit TLS, below the email domain only, and only when one
+ * of its mail exchangers `mxHosts` is the domain or below it. A domain whose
  * mail goes elsewhere is served by a provider with `mxDomains`.
  */
-export function mxGuessOffer(domain: string): Offer {
+export function mxGuessOffer(domain: string, mxHosts: string[]): Offer {
+  if (!mxHosts.some((h) => underDomain(h, domain))) {
+    return { imap: [], smtp: [], refused: [`mx: no mail exchanger of ${domain} is below it`], probe: true };
+  }
   const entry = (host: string, port: number): Candidate => ({ host, port, secure: true, starttls: false });
   return {
     imap: [`imap.${domain}`, `mail.${domain}`].map((h) => entry(h, 993)),
@@ -139,6 +148,9 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
     }),
   ]).finally(() => clearTimeout(timer));
 }
+
+/** How long before the end of a discovery the mx answer is taken over a source still running. */
+const LATE_MARGIN_MS = 1_000;
 
 const defaultLookup: LookupAll = (host) => dns.lookup(host, { all: true });
 
@@ -371,6 +383,7 @@ export class ProviderDiscovery {
     this.opts = { ...DISCOVERY_DEFAULTS, ...opts };
     const lookup = deps.lookup ?? defaultLookup;
     const resolver = new dns.Resolver({ timeout: this.opts.dnsTimeoutMs, tries: 2 });
+    const mx = deps.mxHosts ? undefined : new MxLookup({}, { timeoutMs: this.opts.dnsTimeoutMs });
     this.deps = {
       lookup,
       resolveSrv: deps.resolveSrv ?? ((name) => resolver.resolveSrv(name)),
@@ -383,6 +396,7 @@ export class ProviderDiscovery {
             dnsTimeoutMs: this.opts.dnsTimeoutMs,
             maxBytes: this.opts.maxBytes,
           })),
+      mxHosts: deps.mxHosts ?? ((domain) => mx!.hosts(domain)),
       probeTls: deps.probeTls ?? ((host, address, port) => probeTls(host, address, port, this.opts.probeTimeoutMs)),
       now: deps.now ?? Date.now,
     };
@@ -453,11 +467,27 @@ export class ProviderDiscovery {
     const early = this.config.sources.includes("mx")
       ? this.tryOffers(domain, "mx", name, mxReasons).catch(() => null)
       : null;
-    for (const source of this.config.sources) {
-      if (source === "mx") continue;
-      const found = await this.tryOffers(domain, source, name, reasons);
-      if (found) return found;
-    }
+    const ordered = (async () => {
+      for (const source of this.config.sources) {
+        if (source === "mx") continue;
+        const found = await this.tryOffers(domain, source, name, reasons);
+        if (found) return found;
+      }
+      return null;
+    })();
+    // Near the end of the time a slow source has, the mx answer found by then is taken instead of nothing.
+    let timer: NodeJS.Timeout | undefined;
+    const late = Symbol("late");
+    const first = early
+      ? await Promise.race([
+          ordered,
+          new Promise<typeof late>((resolve) => {
+            timer = setTimeout(() => resolve(late), Math.max(0, this.opts.totalTimeoutMs - LATE_MARGIN_MS));
+          }),
+        ]).finally(() => clearTimeout(timer))
+      : await ordered;
+    if (first !== late && first) return first;
+    if (first === late) ordered.catch(() => {});
     if (early) {
       const found = await early;
       reasons.push(...mxReasons);
@@ -503,7 +533,7 @@ export class ProviderDiscovery {
     } else if (source === "srv") {
       yield srvOffer(domain, this.deps.resolveSrv);
     } else {
-      yield Promise.resolve(mxGuessOffer(domain));
+      yield this.deps.mxHosts(domain).then((hosts) => mxGuessOffer(domain, hosts));
     }
   }
 
@@ -576,8 +606,10 @@ export function storedDiscoveredProvider(domain: string, json: string, config: D
   const smtp = entry(p?.smtp, "smtp");
   const source = DISCOVERY_SOURCES.find((s) => s === p?.discovered?.source);
   if (!imap || !smtp || !source) return null;
-  // Guessed names are used only while guessing is on.
-  if (source === "mx" && !config.sources.includes("mx")) return null;
+  // Guessed names are used only while guessing is on, and only below the domain itself.
+  if (source === "mx" && (!config.sources.includes("mx") || !underDomain(imap.host, domain) || !underDomain(smtp.host, domain))) {
+    return null;
+  }
   return { imap, smtp, sieve: null, carddav: null, auth: { mech: ["PLAIN", "LOGIN"] }, discovered: { domain, source } };
 }
 

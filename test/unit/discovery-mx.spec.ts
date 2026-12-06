@@ -119,8 +119,10 @@ describe("discovery source mx", () => {
     expect(parseDiscovery("mx,autoconfig,srv")).toEqual(["autoconfig", "srv", "mx"]);
   });
 
-  it("guesses below the email domain only, never below another domain", () => {
-    const offer = mxGuessOffer("dvgames.ru");
+  it("guesses below the email domain only, and only when it runs its own mail", () => {
+    expect(mxGuessOffer("dvgames.ru", ["mx1.beget.com"]).imap).toEqual([]);
+    expect(mxGuessOffer("github.io", ["mx.example.net"]).imap).toEqual([]);
+    const offer = mxGuessOffer("dvgames.ru", ["mail.dvgames.ru"]);
     expect(offer.imap.map((c) => `${c.host}:${c.port}`)).toEqual(["imap.dvgames.ru:993", "mail.dvgames.ru:993"]);
     expect(offer.smtp.map((c) => `${c.host}:${c.port}`)).toEqual(["smtp.dvgames.ru:465", "mail.dvgames.ru:465"]);
     expect(offer.imap.every((c) => c.secure && !c.starttls)).toBe(true);
@@ -137,6 +139,7 @@ describe("discovery source mx", () => {
       fetchText: async () => {
         throw new Error("answered 404");
       },
+      mxHosts: async (domain) => [`mx.${domain}`],
       probeTls: async (host, address, port) => {
         probed.push(`${host}@${address}:${port}`);
         if (!tlsHosts.includes(host)) throw new Error(`${host}: no TLS answer`);
@@ -182,6 +185,17 @@ describe("discovery source mx", () => {
     expect(storedDiscoveredProvider("example.org", json, { sources: ["mx"], allowedHosts: [] })?.discovered?.source).toBe("mx");
     expect(storedDiscoveredProvider("example.org", json, { sources: ["autoconfig"], allowedHosts: [] })).toBeNull();
     expect(storedDiscoveredProvider("example.org", json.replace('"mx"', '"guess"'), { sources: ["mx"], allowedHosts: [] })).toBeNull();
+    const elsewhere = json.replaceAll("example.org", "beget.com").replace('"domain":"beget.com"', '"domain":"example.org"');
+    expect(storedDiscoveredProvider("example.org", elsewhere, { sources: ["mx"], allowedHosts: [] })).toBeNull();
+  });
+
+  it("takes the mx answer when a slower source would use up the time", async () => {
+    const { d } = deps(["imap.example.org", "smtp.example.org"]);
+    d.fetchText = () => new Promise(() => {});
+    const started = Date.now();
+    const p = await new ProviderDiscovery({ sources: ["autoconfig", "mx"], allowedHosts: [] }, d, { totalTimeoutMs: 1500 }).discover("example.org");
+    expect(p?.discovered?.source).toBe("mx");
+    expect(Date.now() - started).toBeLessThan(1500);
   });
 
   async function peer(onConnection: (s: net.Socket) => void): Promise<{ port: number; close: () => Promise<void> }> {
