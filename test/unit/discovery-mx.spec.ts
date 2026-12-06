@@ -201,6 +201,17 @@ describe("discovery source mx", () => {
     expect(p?.discovered?.source).toBe("autoconfig");
   });
 
+  it("after the threshold takes a source's answer while mx is still running", async () => {
+    const { d } = deps(["imap.example.org", "smtp.example.org"]);
+    d.mxHosts = () => new Promise(() => {});
+    d.fetchText = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      return `<clientConfig><emailProvider id="x"><incomingServer type="imap"><hostname>imap.example.org</hostname><port>993</port><socketType>SSL</socketType></incomingServer><outgoingServer type="smtp"><hostname>smtp.example.org</hostname><port>465</port><socketType>SSL</socketType></outgoingServer></emailProvider></clientConfig>`;
+    };
+    const p = await new ProviderDiscovery({ sources: ["autoconfig", "mx"], allowedHosts: [] }, d, { totalTimeoutMs: 1200 }).discover("example.org");
+    expect(p?.discovered?.source).toBe("autoconfig");
+  });
+
   it("takes the mx answer when a slower source would use up the time", async () => {
     const { d } = deps(["imap.example.org", "smtp.example.org"]);
     d.fetchText = () => new Promise(() => {});

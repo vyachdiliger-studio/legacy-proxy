@@ -149,6 +149,19 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   ]).finally(() => clearTimeout(timer));
 }
 
+/** The first of `answers` to resolve to a provider, or null once all gave none. */
+function firstFound(answers: Promise<ProviderConfig | null>[]): Promise<ProviderConfig | null> {
+  return new Promise((resolve) => {
+    let left = answers.length;
+    for (const a of answers) {
+      a.then(
+        (found) => (found ? resolve(found) : --left === 0 && resolve(null)),
+        () => --left === 0 && resolve(null),
+      );
+    }
+  });
+}
+
 /** How long before the end of a discovery the mx answer is taken over a source still running. */
 const LATE_MARGIN_MS = 1_000;
 
@@ -488,13 +501,9 @@ export class ProviderDiscovery {
       : await ordered;
     if (first !== late && first) return first;
     if (early) {
-      const found = await early;
+      // After the threshold the first of mx and the sources still running that finds servers wins.
+      const found = first === late ? await firstFound([early, ordered]) : await early;
       reasons.push(...mxReasons);
-      if (found) return found;
-    }
-    // No mx answer: a source still running may answer until the time is up.
-    if (first === late) {
-      const found = await ordered;
       if (found) return found;
     }
     log.info({ domain, reasons }, "discovery found no usable mail servers");
