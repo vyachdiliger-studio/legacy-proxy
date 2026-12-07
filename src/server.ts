@@ -399,7 +399,8 @@ app.post("/api/login", async (req, reply) => {
     try {
       probe = await openImap({ provider: found.provider, creds });
     } catch (e) {
-      gate.finish(isCredentialRefusal(e) ? "refused" : "error");
+      // At servers a user named, any failure counts: they can be made to stall.
+      gate.finish(isCredentialRefusal(e) || found.provider.manual ? "refused" : "error");
       log.warn({ ...imapErrorDetails(e), provider: found.name }, "login IMAP probe failed");
       // The mail server's answer stays in the log: a caller without a session learns only that it failed.
       // Servers named by hand that now refuse the password: named again, like an address with none.
@@ -1177,7 +1178,8 @@ async function basicLogin(
     probe = await openImap({ provider, creds });
   } catch (e) {
     const refused = isCredentialRefusal(e);
-    gate.finish(refused ? "refused" : "error");
+    // At servers a user named, any failure counts: they can be made to stall.
+    gate.finish(refused || provider.manual ? "refused" : "error");
     // Credentials the server refused are no longer ones the proxy knows.
     if (refused) basicCache.delete(tag);
     log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
