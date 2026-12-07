@@ -72,6 +72,8 @@ export async function verifySmtp(provider: ProviderConfig, creds: Credentials, t
   } finally {
     clearTimeout(deadline);
     conn.close();
+    // close() only half-closes a connected socket: a peer that keeps its side open must not hold it.
+    (conn as unknown as { _socket?: { destroy(): void } })._socket?.destroy();
   }
 }
 

@@ -210,6 +210,11 @@ async function loginProvider(username: string, explicit?: string, password?: str
   // Servers the user named by hand for this address and password come first:
   // a provider added later never gets a password proved there.
   const named = !explicit && password !== undefined ? manualFor(username, password) : null;
+  if (named === "blocked") {
+    // Kept servers that today's settings refuse: the password goes nowhere else.
+    log.warn({ domain: emailDomain(username) ?? null }, "login refused: servers named by hand for this address are not allowed now");
+    return null;
+  }
   if (named) return named;
   const found = await resolveLoginProvider(
     cfg,
@@ -235,12 +240,16 @@ const manualAddress = (username: string) => username.trim().toLowerCase();
 const manualTag = (username: string, password: string) =>
   credentialTag(cfg.vaultKey, { mech: "PLAIN", username: manualAddress(username), password });
 
-/** The servers the user named by hand for `username`, when they were proved with this password. */
-function manualFor(username: string, password: string): LoginProvider | null {
-  if (!manualServersOn) return null;
+/**
+ * The servers the user named by hand for `username`, when they were proved
+ * with this password; "blocked" when they were, but MANUAL_SERVERS or
+ * DISCOVERY_ALLOWED_HOSTS no longer allow them.
+ */
+function manualFor(username: string, password: string): LoginProvider | "blocked" | null {
   const name = store.manualLogin(manualAddress(username), manualTag(username, password));
-  const provider = name ? cfg.manual?.get(name) : undefined;
-  return provider ? { name: name!, provider: structuredClone(provider) } : null;
+  if (!name) return null;
+  const provider = cfg.manual?.get(name);
+  return provider ? { name, provider: structuredClone(provider) } : "blocked";
 }
 
 /**

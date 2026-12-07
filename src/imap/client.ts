@@ -16,6 +16,8 @@ export interface ImapConnOpts {
   timeoutMs?: number;
 }
 
+const MANUAL_TIMEOUT_MS = 15_000;
+
 export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
   const { provider, creds } = opts;
   let auth: { user: string; pass?: string; accessToken?: string };
@@ -41,7 +43,7 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     ...(starttls ? { doSTARTTLS: true } : {}),
     auth,
     logger: imapflowLogger,
-    ...(opts.timeoutMs ? { connectionTimeout: opts.timeoutMs, greetingTimeout: opts.timeoutMs, socketTimeout: opts.timeoutMs } : {}),
+    ...(opts.timeoutMs ?? provider.manual ? { connectionTimeout: opts.timeoutMs ?? MANUAL_TIMEOUT_MS, greetingTimeout: opts.timeoutMs ?? MANUAL_TIMEOUT_MS } : {}),
   });
   // imapflow reports a socket timeout or reset as an 'error' event, and an
   // EventEmitter with no listener throws it from a timer: an uncaught
@@ -51,7 +53,9 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
   client.on("error", (err: unknown) => {
     log.debug({ host: provider.imap.host, ...imapErrorDetails(err) }, "imap connection error");
   });
-  if (!opts.timeoutMs) {
+  // Servers a user named are always held to the deadline and the PREAUTH check.
+  const timeoutMs = opts.timeoutMs ?? (provider.manual ? MANUAL_TIMEOUT_MS : undefined);
+  if (!timeoutMs) {
     await client.connect();
     log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
     return client;
@@ -64,9 +68,17 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     preauth = true;
     return initialPREAUTH(...args);
   };
-  const deadline = setTimeout(() => client.close(), opts.timeoutMs);
+  let deadline: NodeJS.Timeout | undefined;
   try {
-    await client.connect();
+    await Promise.race([
+      client.connect(),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => {
+          client.close();
+          reject(Object.assign(new Error("IMAP connect timed out"), { code: "ETIMEDOUT" }));
+        }, timeoutMs);
+      }),
+    ]);
   } catch (e) {
     client.close();
     throw e;
