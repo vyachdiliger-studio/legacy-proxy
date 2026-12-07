@@ -21,7 +21,8 @@ import {
   type ManualServers,
   type ServerEntry,
 } from "./auth/manual.js";
-import { DiscoveryRefusal, hostAllowed } from "./auth/discovery.js";
+import { DiscoveryRefusal, hostAllowed, resolvePublicAddress } from "./auth/discovery.js";
+import { reachable } from "./auth/reach.js";
 import { sealCredentials, openCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
 import {
   credentialTag,
@@ -327,9 +328,41 @@ async function proveManual(
 /** What a check of one server a user named found. */
 type CheckResult = "ok" | "refused" | "unreachable" | "not_public";
 
+// Connections to servers users name, at once, across all checks: a check waits for a free one.
+const MAX_MANUAL_DIALS = 16;
+let manualDials = 0;
+const dialQueue: (() => void)[] = [];
+async function withDial<T>(fn: () => Promise<T>): Promise<T> {
+  if (manualDials >= MAX_MANUAL_DIALS) await new Promise<void>((resolve) => dialQueue.push(resolve));
+  manualDials++;
+  try {
+    return await fn();
+  } finally {
+    manualDials--;
+    dialQueue.shift()?.();
+  }
+}
+
+/** Does `entry` answer at its checked address, without any credential (auth/reach.ts)? */
+async function answers(entry: ServerEntry): Promise<boolean> {
+  if (!hostAllowed(entry.host, cfg.discovery?.allowedHosts ?? [])) return false;
+  return withDial(async () => {
+    try {
+      const { address } = await resolvePublicAddress(entry.host);
+      return await reachable(entry.host, address, entry.port, entry.security);
+    } catch {
+      return false;
+    }
+  });
+}
+
 /** Log in at one server a user named, as /api/login would, and leave: nothing is kept. */
 async function checkServer(service: "imap" | "smtp", entry: ServerEntry, creds: Credentials): Promise<CheckResult> {
   if (!hostAllowed(entry.host, cfg.discovery?.allowedHosts ?? [])) return "not_public";
+  return withDial(() => loginAt(service, entry, creds));
+}
+
+async function loginAt(service: "imap" | "smtp", entry: ServerEntry, creds: Credentials): Promise<CheckResult> {
   const { provider } = manualProvider({ imap: entry, smtp: entry });
   try {
     if (service === "imap") (await openImap({ provider, creds, timeoutMs: MANUAL_PROBE_TIMEOUT_MS })).close();
@@ -471,18 +504,24 @@ app.post("/api/login", async (req, reply) => {
   return { token, accountId: String(account.id), apiUrl: `${cfg.publicUrl}/jmap` };
 });
 
-// Servers a user names by hand, checked one by one before they are named
-// (MANUAL_SERVERS=on): { username, password, imap?: [server], smtp?: [server] },
-// at most MAX_CHECKED_SERVERS each, all at once. Answers { imap?: [result],
-// smtp?: [result] } in the same order, a result being ok, refused,
-// unreachable or not_public. Nothing is kept. One check takes one login
-// slot, and counts as a failed login unless some server accepted the login.
+// Servers a user names by hand, checked before they are named
+// (MANUAL_SERVERS=on): { username, password, imap?: [server], smtp?: [server],
+// find? }, at most MAX_CHECKED_SERVERS each (duplicates dropped). Without
+// `find` every server is logged in at, at once. With `find: true` the servers
+// are candidates in order: all are first asked without any credential (TLS
+// handshake, or a connection for STARTTLS), and the password goes only to
+// those that answer, one at a time, until one accepts it. Answers
+// { imap?: [result], smtp?: [result] } in the order given, a result being ok,
+// refused, unreachable, not_public or skipped (find: not tried after a
+// server worked). Nothing is kept. One check takes one login slot and counts
+// as a failed login unless every list had a server that accepted the login.
 app.post("/api/check-servers", async (req, reply) => {
   if (!manualServersOn) return reply.code(404).send({ error: "not found" });
   const b = (req.body ?? {}) as Record<string, unknown>;
   const { username, password } = b;
   if (typeof username !== "string" || !username || username.length > MAX_USERNAME_LENGTH) return reply.code(400).send({ error: "invalid request" });
   if (typeof password !== "string" || !password || password.length > MAX_SECRET_LENGTH) return reply.code(400).send({ error: "invalid request" });
+  if (b.find !== undefined && typeof b.find !== "boolean") return reply.code(400).send({ error: "invalid request" });
   if (bridgeSecretOffered(password)) return reply.code(401).send({ error: "auth failed" });
   const lists: Partial<Record<"imap" | "smtp", ServerEntry[]>> = {};
   for (const service of ["imap", "smtp"] as const) {
@@ -501,21 +540,46 @@ app.post("/api/check-servers", async (req, reply) => {
 
   const gate = await logins.begin(req.ip, username);
   if (!gate.ok) return sendLimited(reply, gate);
-  if (await loginProvider(username)) {
-    gate.finish("error");
-    return reply.code(409).send({ error: "mail server known", reason: "mail_server_known" });
+  let outcome: "accepted" | "refused" | "error" = "refused";
+  try {
+    if (await loginProvider(username)) {
+      outcome = "error";
+      return reply.code(409).send({ error: "mail server known", reason: "mail_server_known" });
+    }
+    const creds: Credentials = { mech: "PLAIN", username, password };
+    const key = (e: ServerEntry) => `${e.host}:${e.port}:${e.security}`;
+    const answer: Partial<Record<"imap" | "smtp", (CheckResult | "skipped")[]>> = {};
+    await Promise.all(
+      (["imap", "smtp"] as const).map(async (service) => {
+        const entries = lists[service];
+        if (!entries) return;
+        // Each distinct server once.
+        const distinct = [...new Map(entries.map((e) => [key(e), e])).values()];
+        const results = new Map<string, CheckResult | "skipped">();
+        if (b.find) {
+          const answered = await Promise.all(distinct.map((e) => answers(e)));
+          let found = false;
+          for (const [i, e] of distinct.entries()) {
+            if (found) results.set(key(e), "skipped");
+            else if (!answered[i]) results.set(key(e), hostAllowed(e.host, cfg.discovery?.allowedHosts ?? []) ? "unreachable" : "not_public");
+            else {
+              const r = await checkServer(service, e, creds);
+              results.set(key(e), r);
+              found = r === "ok";
+            }
+          }
+        } else {
+          const checked = await Promise.all(distinct.map((e) => checkServer(service, e, creds)));
+          distinct.forEach((e, i) => results.set(key(e), checked[i]!));
+        }
+        answer[service] = entries.map((e) => results.get(key(e))!);
+      }),
+    );
+    if (Object.values(answer).every((list) => list?.includes("ok"))) outcome = "accepted";
+    return answer;
+  } finally {
+    gate.finish(outcome);
   }
-  const creds: Credentials = { mech: "PLAIN", username, password };
-  const answer: Partial<Record<"imap" | "smtp", CheckResult[]>> = {};
-  await Promise.all(
-    (["imap", "smtp"] as const).map(async (service) => {
-      const entries = lists[service];
-      if (entries) answer[service] = await Promise.all(entries.map((e) => checkServer(service, e, creds)));
-    }),
-  );
-  const accepted = Object.values(answer).some((results) => results?.includes("ok"));
-  gate.finish(accepted ? "accepted" : "refused");
-  return answer;
 });
 
 // Ends the caller's own session token. Other sessions of the account, and the

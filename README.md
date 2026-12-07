@@ -582,17 +582,21 @@ it keeps them. A failure says which and why in `reason`: `imap_refused` or
 address that a provider serves is answered `409` with `mail_server_known`;
 `servers` with `MANUAL_SERVERS` off, `400`.
 
-Before that, a client may check servers one by one, without naming them:
+Before that, a client may check servers, without naming them:
 `POST /api/check-servers` with `{ "username", "password", "imap": [server],
 "smtp": [server] }` (either list or both, at most 6 servers each, in the form
 above) logs in at each at once and answers `{ "imap": [result], "smtp":
 [result] }` in the same order, a result being `ok`, `refused` (the server
 refused the password, or let anyone in without it), `unreachable` or
-`not_public`. Nothing is kept. One check takes one login slot and counts as a
-failed login unless some server accepted the login; an address a provider
-serves is answered `409` with `mail_server_known`, and with `MANUAL_SERVERS`
-off the route is `404`. A client can offer the usual names and ports this way
-and fill in the first that works.
+`not_public`. With `"find": true` the lists are candidates in order: every
+one is first asked without any credential (a TLS handshake with a valid
+certificate, or a connection for STARTTLS), and the password goes only to
+those that answer, one at a time, until one accepts it; the rest are
+`skipped`. Nothing is kept. Duplicates are checked once, and at most 16
+connections to such servers run at once across all checks. One check takes
+one login slot and counts as a failed login unless every list had a server
+that accepted the login; an address a provider serves is answered `409` with
+`mail_server_known`, and with `MANUAL_SERVERS` off the route is `404`.
 
 What a user names is untrusted, as with discovery:
 

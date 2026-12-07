@@ -85,6 +85,16 @@ vi.mock("node:dns/promises", () => {
   return { default: { lookup, Resolver }, lookup, Resolver };
 });
 
+// Which servers answer without a credential (the first step of find).
+const reachableHosts = new Set(["imap.own.example", "smtp.own.example", "smtp.wrong.example", "down.example.net"]);
+const reached: string[] = [];
+vi.mock("../../src/auth/reach.js", () => ({
+  reachable: async (host: string) => {
+    reached.push(host);
+    return reachableHosts.has(host);
+  },
+}));
+
 let app: FastifyInstance;
 let dir: string;
 
@@ -206,6 +216,18 @@ describe("servers named by hand", () => {
     expect((await check({ username: "cat@own.example", password: "pw", imap: [{ ...own.imap, port: 22 }] })).statusCode).toBe(400);
     expect((await check({ username: "cat@own.example", password: "pw", imap: Array(7).fill(own.imap) })).statusCode).toBe(400);
     expect((await check({ username: "a@posteo.de", password: "pw", imap: [own.imap] })).statusCode).toBe(409);
+    // find: asked without the password first, the password only to those that answer, in order, until one works.
+    imapOptions.length = 0;
+    reached.length = 0;
+    const find = await check({
+      username: "cat@own.example",
+      password: "pw",
+      find: true,
+      imap: [{ host: "imap.nothere.example", port: 993, security: "ssl" }, { host: "down.example.net", port: 993, security: "ssl" }, own.imap, { ...own.imap, port: 143, security: "starttls" }],
+      smtp: [{ host: "smtp.wrong.example", port: 465, security: "ssl" }, own.smtp, own.smtp],
+    });
+    expect(find.json()).toEqual({ imap: ["unreachable", "unreachable", "ok", "skipped"], smtp: ["refused", "ok", "ok"] });
+    expect(imapOptions.map((o) => o.servername)).toEqual(["down.example.net", "imap.own.example"]);
     // Checked, not named: the address still has no mail server.
     const session = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("cat@own.example", "pw") } });
     expect([session.statusCode, session.json().reason]).toEqual([401, "no_mail_server"]);
