@@ -10,15 +10,26 @@
 // - Every host must be a plain host name resolving to public addresses only,
 //   and every connection goes to the address checked at that moment
 //   (connectHost), as for a discovered provider.
-// - Servers named for an address serve that address only, and only with the
-//   credentials they were proved with (the credentials' tag): nobody can
-//   point someone else's address at a server of their choosing. Another
-//   password, or other servers, need a new login with servers.
+// - Only the usual mail ports: IMAP 993 (TLS) and 143 (STARTTLS), submission
+//   465 (TLS), 587 and 25 (STARTTLS) and 2525; and the hosts must match
+//   DISCOVERY_ALLOWED_HOSTS when it is set. Off unless MANUAL_SERVERS=on.
+// - A login must really log in: an IMAP server that greets with PREAUTH, or
+//   an SMTP server that offers no AUTH, is refused.
+// - Servers named for an address serve that address with the password they
+//   were proved with only (its credentials' tag). Each password has its own
+//   binding, so naming servers for an address never changes what another
+//   password of it reaches. A login with that password goes to these servers
+//   before any provider, so a provider added later never receives it.
+//   A successful login at the named servers is all the proof there is: the
+//   proxy can't know whether the address on them is the one claimed.
 // - The provider's key is `manual:<hash of the servers>`, so other servers
 //   for the same address are another account, with nothing cached shared.
 import crypto from "node:crypto";
 import { domainToASCII } from "node:url";
 import { plainHostName, type ProviderConfig } from "../util/config.js";
+
+/** The ports servers may be named on. */
+export const MANUAL_PORTS = { imap: [993, 143], smtp: [465, 587, 25, 2525] } as const;
 
 /** Account kinds of hand-named providers start with this, followed by a hash of the servers. */
 export const MANUAL_PREFIX = "manual:";
@@ -46,7 +57,7 @@ export function parseManualServers(value: unknown): ManualServers | { error: str
     const ascii = typeof e.host === "string" && e.host.length <= 253 ? domainToASCII(e.host.trim().toLowerCase()) : "";
     const host = ascii ? plainHostName(ascii) : null;
     if (!host) return { error: `invalid_${service}_host` };
-    if (typeof e.port !== "number" || !Number.isInteger(e.port) || e.port < 1 || e.port > 65535) {
+    if (typeof e.port !== "number" || !(MANUAL_PORTS[service] as readonly number[]).includes(e.port)) {
       return { error: `invalid_${service}_port` };
     }
     if (e.security !== "ssl" && e.security !== "starttls") return { error: `invalid_${service}_security` };
@@ -64,7 +75,7 @@ const transport = (s: ServerEntry) => ({ host: s.host, port: s.port, secure: s.s
 /** The provider entry and its key for `servers`. */
 export function manualProvider(servers: ManualServers): { name: string; provider: ProviderConfig } {
   const canonical = JSON.stringify([servers.imap.host, servers.imap.port, servers.imap.security, servers.smtp.host, servers.smtp.port, servers.smtp.security]);
-  const hash = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+  const hash = crypto.createHash("sha256").update(canonical).digest("hex");
   return {
     name: `${MANUAL_PREFIX}${hash}`,
     provider: {

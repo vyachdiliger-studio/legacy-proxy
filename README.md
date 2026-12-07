@@ -559,9 +559,10 @@ The proxy is public, so what a domain publishes is not trusted:
 
 ### Servers named by hand
 
-For an address nothing above serves, a client may send the servers the user
-names, as mail clients ask for them when they can't find any, in the
-`/api/login` body:
+With `MANUAL_SERVERS=on`, a login for an address nothing above serves is
+answered `401` with `"reason": "no_mail_server"`, and a client may then send
+the servers the user names, as mail clients ask for them, in the `/api/login`
+body:
 
 ```json
 {
@@ -578,22 +579,32 @@ The proxy logs in at the IMAP server and at the SMTP submission server before
 it keeps them. A failure says which and why in `reason`: `imap_refused` or
 `smtp_refused` (401: the server refused the password), `imap_unreachable` or
 `smtp_unreachable` (502), `imap_not_public` or `smtp_not_public` (422). An
-address that a provider serves is answered `409` with `mail_server_known`.
+address that a provider serves is answered `409` with `mail_server_known`;
+`servers` with `MANUAL_SERVERS` off, `400`.
 
 What a user names is untrusted, as with discovery:
 
 - `security` is `ssl` (implicit TLS) or `starttls`; there is no plain
   connection. Certificates must be valid for the host name.
-- A host must be a plain host name that resolves to public addresses only,
-  and every connection resolves it again and goes to the checked address.
-- The servers serve that address only, and only with the password they were
-  proved with (the address's case aside). Another password for the address,
-  or another address of the domain, gets `no_mail_server` again: nobody can
-  point someone else's address at a server of their choosing.
-- Accounts on them are stored under `manual:<hash of the servers>`, so other
-  servers for the same address are another account. The servers are kept in
-  the database and serve their address again after a restart; a later login
-  with servers for the address replaces them.
+- Ports: IMAP 993 or 143, submission 465, 587, 25 or 2525.
+- A host must be a plain host name that resolves to public addresses only
+  (and match `DISCOVERY_ALLOWED_HOSTS` when it is set), and every connection
+  resolves it again and goes to the checked address. Each phase of the check
+  has 15 seconds.
+- The login must really happen: an IMAP server that greets with `PREAUTH`, or
+  an SMTP server that offers no `AUTH`, is refused.
+- The servers serve the address with the password they were proved with only
+  (the address's case aside); each password has its own binding, so servers
+  named for an address with one password never change where another goes. A
+  login with that password goes to these servers before any provider, so one
+  added later never receives it. When the servers later refuse it, the answer
+  is `no_mail_server` again.
+- A login at the named servers is all the proof there is: the proxy can't
+  know that the account there is the address claimed. It only makes sure that
+  nobody else's password reaches servers they did not name themselves.
+- Accounts on them are stored under `manual:<sha-256 of the servers>`, so
+  other servers for the same address are another account. The servers are
+  kept in the database and serve their address again after a restart.
 
 ### Gmail
 
@@ -1025,6 +1036,7 @@ network and needs no published port at all. Publish it on all interfaces
 | `PROVIDERS_FILE`           | `/etc/legacy-proxy/providers.json` | provider catalogue                                   |
 | `DISCOVERY`                | unset (off)                        | `autoconfig`, `srv`, `mx`, comma-separated; see [Discovery](#discovery) |
 | `DISCOVERY_ALLOWED_HOSTS`  | unset (every public host)          | host names discovered mail servers must be under     |
+| `MANUAL_SERVERS`           | unset (off)                        | `on`: users may name mail servers by hand; see [Servers named by hand](#servers-named-by-hand) |
 | `LOG_LEVEL`                | `info`                             | pino level                                           |
 | `MAX_CONCURRENT_REQUESTS`  | `10`                               | per account, advertised and enforced (see below)     |
 | `MAX_OBJECTS_IN_GET`       | `500`                              | advertised and enforced (see below)                  |

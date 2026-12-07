@@ -18,32 +18,44 @@ vi.mock("imapflow", () => ({
       imapOptions.push(opts);
     }
     on() {}
+    authenticated: unknown = false;
     async connect() {
+      if (this.opts.servername === "preauth.example") {
+        this.authenticated = true;
+        return;
+      }
       if (this.opts.servername === "down.example.net") throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
       if ((this.opts.auth as { pass?: string }).pass !== "pw") {
         throw Object.assign(new Error("Authentication failed"), { authenticationFailed: true });
       }
+      this.authenticated = "ann";
     }
     async logout() {}
     close() {}
   },
 }));
 
+// The submission check: an SMTP connection that must log in (AUTH).
 const smtpOptions: Record<string, unknown>[] = [];
-vi.mock("nodemailer", () => ({
-  default: {
-    createTransport: (opts: Record<string, unknown>) => {
+vi.mock("nodemailer/lib/smtp-connection/index.js", () => ({
+  default: class {
+    authenticated = false;
+    constructor(private opts: Record<string, unknown>) {
       smtpOptions.push(opts);
-      return {
-        verify: async () => {
-          if ((opts.auth as { pass?: string }).pass !== "pw" || opts.servername === "smtp.wrong.example") {
-            throw Object.assign(new Error("Invalid login"), { code: "EAUTH" });
-          }
-          return true;
-        },
-        close() {},
-      };
-    },
+    }
+    once() {}
+    connect(done: () => void) {
+      setImmediate(done);
+    }
+    login(auth: { pass: string }, done: (err?: Error) => void) {
+      if (this.opts.servername === "smtp.noauth.example") return done(Object.assign(new Error("Command not recognized"), { code: "EAUTH", responseCode: 502 }));
+      if (auth.pass !== "pw" || this.opts.servername === "smtp.wrong.example") {
+        return done(Object.assign(new Error("Invalid login"), { code: "EAUTH", responseCode: 535 }));
+      }
+      this.authenticated = true;
+      done();
+    }
+    close() {}
   },
 }));
 
@@ -51,6 +63,8 @@ const answers: Record<string, string[]> = {
   "imap.own.example": ["203.0.114.20"],
   "smtp.own.example": ["203.0.114.21"],
   "smtp.wrong.example": ["203.0.114.22"],
+  "smtp.noauth.example": ["203.0.114.24"],
+  "preauth.example": ["203.0.114.25"],
   "down.example.net": ["203.0.114.23"],
   "intranet.example": ["10.0.0.5"],
 };
@@ -107,6 +121,7 @@ beforeAll(async () => {
     PROVIDERS_FILE: path.join(dir, "providers.json"),
     DEFAULT_PROVIDER: "none",
     DISCOVERY: "srv",
+    MANUAL_SERVERS: "on",
     VAULT_KEY: crypto.randomBytes(32).toString("base64"),
     SESSION_HMAC_KEY: crypto.randomBytes(32).toString("base64"),
     LOG_LEVEL: "silent",
@@ -131,13 +146,14 @@ describe("servers named by hand", () => {
     expect(parseManualServers({ ...own, imap: { ...own.imap, host: "10.0.0.1" } })).toEqual({ error: "invalid_imap_host" });
     expect(parseManualServers({ ...own, imap: { ...own.imap, host: "localhost" } })).toEqual({ error: "invalid_imap_host" });
     expect(parseManualServers({ ...own, smtp: { ...own.smtp, port: 70000 } })).toEqual({ error: "invalid_smtp_port" });
+    expect(parseManualServers({ ...own, imap: { ...own.imap, port: 22 } })).toEqual({ error: "invalid_imap_port" });
     expect(parseManualServers({ ...own, smtp: { ...own.smtp, security: "none" } })).toEqual({ error: "invalid_smtp_security" });
     expect(parseManualServers("x")).toEqual({ error: "invalid_servers" });
   });
 
   it("are kept under a key made from the servers, and read back only under it", () => {
     const { name, provider } = manualProvider(parseManualServers(own) as never);
-    expect(name).toMatch(/^manual:[0-9a-f]{16}$/);
+    expect(name).toMatch(/^manual:[0-9a-f]{64}$/);
     expect(provider).toMatchObject({ imap: { host: "imap.own.example", secure: true }, smtp: { port: 587, secure: false, starttls: true }, manual: true });
     expect(storedManualProvider(name, JSON.stringify(provider))).toEqual(provider);
     expect(storedManualProvider("manual:0000000000000000", JSON.stringify(provider))).toBeNull();
@@ -164,6 +180,10 @@ describe("servers named by hand", () => {
     expect([down.statusCode, down.json().reason]).toEqual([502, "imap_unreachable"]);
     const inside = await login({ username: "ann@own.example", password: "pw", servers: { ...own, imap: { host: "intranet.example", port: 993, security: "ssl" } } });
     expect([inside.statusCode, inside.json().reason]).toEqual([422, "imap_not_public"]);
+    const preauth = await login({ username: "ann@own.example", password: "pw", servers: { ...own, imap: { host: "preauth.example", port: 993, security: "ssl" } } });
+    expect([preauth.statusCode, preauth.json().reason]).toEqual([401, "imap_refused"]);
+    const noauth = await login({ username: "ann@own.example", password: "pw", servers: { ...own, smtp: { host: "smtp.noauth.example", port: 587, security: "starttls" } } });
+    expect([noauth.statusCode, noauth.json().reason]).toEqual([502, "smtp_unreachable"]);
     const bad = await login({ username: "ann@own.example", password: "pw", servers: { imap: own.imap } });
     expect([bad.statusCode, bad.json().error]).toEqual([400, "invalid_smtp"]);
     const still = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "pw") } });
@@ -184,6 +204,10 @@ describe("servers named by hand", () => {
     const other = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "guess") } });
     expect([other.statusCode, other.json().reason]).toEqual([401, "no_mail_server"]);
     expect(imapOptions).toEqual([]);
+    // Servers named for the address with another password leave this binding as it was.
+    const otherPw = await login({ username: "ann@own.example", password: "nope", servers: { ...own, imap: { host: "down.example.net", port: 993, security: "ssl" } } });
+    expect(otherPw.statusCode).toBe(502);
+    expect((await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "pw") } })).statusCode).toBe(200);
     // Nor do other addresses of the domain.
     const neighbour = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("bob@own.example", "pw") } });
     expect(neighbour.statusCode).toBe(401);

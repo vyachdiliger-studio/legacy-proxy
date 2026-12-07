@@ -115,7 +115,7 @@ describe("a domain with no provider", () => {
     warnings.length = 0;
     const res = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("bob@nowhere.example", "pw") } });
     expect(res.statusCode).toBe(401);
-    expect(res.json()).toEqual({ error: "unauthorized", reason: "no_mail_server" });
+    expect(res.json()).toEqual({ error: "unauthorized" });
     expect(warnings.join("\n")).toMatch(/login refused: the email domain is not in providers.json, discovery found no usable mail servers/);
   });
 
@@ -127,7 +127,7 @@ describe("a domain with no provider", () => {
       remoteAddress: "192.0.2.77",
     });
     expect(res.statusCode).toBe(401);
-    expect(res.json()).toEqual({ error: "auth failed", reason: "no_mail_server" });
+    expect(res.json()).toEqual({ error: "auth failed" });
   });
 });
 

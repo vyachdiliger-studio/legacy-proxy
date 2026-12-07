@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import SMTPConnection from "nodemailer/lib/smtp-connection/index.js";
 import type { Credentials } from "../auth/credentials.js";
 import { connectHost } from "../auth/discovery.js";
 import { assertTransport, loginName, transportOf } from "../auth/providers.js";
@@ -32,13 +33,39 @@ async function smtpTransport(provider: ProviderConfig, creds: Credentials) {
   });
 }
 
-/** Connect and log in at `provider`'s submission server, sending nothing. Rejects as nodemailer does. */
-export async function verifySmtp(provider: ProviderConfig, creds: Credentials): Promise<void> {
-  const transport = await smtpTransport(provider, creds);
+/**
+ * Connect and log in at `provider`'s submission server, sending nothing. An
+ * AUTH command is always sent, so a server that offers none refuses (EAUTH)
+ * instead of passing unchecked. Every phase has `timeoutMs`; the socket is
+ * destroyed in the end whatever happened.
+ */
+export async function verifySmtp(provider: ProviderConfig, creds: Credentials, timeoutMs = 15_000): Promise<void> {
+  assertTransport("smtp", provider.smtp);
+  const { secure, starttls } = transportOf("smtp", provider.smtp);
+  const target = await connectHost(provider, provider.smtp);
+  const conn = new SMTPConnection({
+    host: target.host,
+    ...(target.servername ? { servername: target.servername } : {}),
+    port: provider.smtp.port,
+    secure,
+    requireTLS: starttls,
+    connectionTimeout: timeoutMs,
+    greetingTimeout: timeoutMs,
+    socketTimeout: timeoutMs,
+  });
+  const deadline = setTimeout(() => conn.close(), timeoutMs * 2);
   try {
-    await transport.verify();
+    await new Promise<void>((resolve, reject) => {
+      conn.once("error", reject);
+      conn.connect(() => resolve());
+    });
+    await new Promise<void>((resolve, reject) => {
+      conn.login({ user: loginName(provider.smtp, creds.username), pass: creds.password ?? "" }, (err) => (err ? reject(err) : resolve()));
+    });
+    if (!conn.authenticated) throw Object.assign(new Error("SMTP server did not authenticate"), { code: "EAUTH" });
   } finally {
-    transport.close();
+    clearTimeout(deadline);
+    conn.close();
   }
 }
 

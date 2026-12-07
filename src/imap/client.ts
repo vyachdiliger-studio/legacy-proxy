@@ -8,6 +8,8 @@ import { log } from "../util/log.js";
 export interface ImapConnOpts {
   provider: ProviderConfig;
   creds: Credentials;
+  /** Connect, greeting and socket timeouts, for a probe of servers a user named (auth/manual.ts). */
+  timeoutMs?: number;
 }
 
 export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
@@ -35,6 +37,7 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     ...(starttls ? { doSTARTTLS: true } : {}),
     auth,
     logger: imapflowLogger,
+    ...(opts.timeoutMs ? { connectionTimeout: opts.timeoutMs, greetingTimeout: opts.timeoutMs, socketTimeout: opts.timeoutMs } : {}),
   });
   // imapflow reports a socket timeout or reset as an 'error' event, and an
   // EventEmitter with no listener throws it from a timer: an uncaught

@@ -14,7 +14,7 @@ import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js
 import { MxLookup } from "./auth/mx.js";
 import { verifySmtp } from "./smtp/submit.js";
 import { manualProvider, parseManualServers, storedManualProvider, type ManualServers } from "./auth/manual.js";
-import { DiscoveryRefusal } from "./auth/discovery.js";
+import { DiscoveryRefusal, hostAllowed } from "./auth/discovery.js";
 import { sealCredentials, openCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
 import {
   credentialTag,
@@ -205,14 +205,16 @@ function bridgeSecretOffered(...secrets: (string | undefined)[]): boolean {
  * faster than the login limits allow.
  */
 async function loginProvider(username: string, explicit?: string, password?: string): Promise<LoginProvider | null> {
-  let found = await resolveLoginProvider(
+  // Servers the user named by hand for this address and password come first:
+  // a provider added later never gets a password proved there.
+  const named = !explicit && password !== undefined ? manualFor(username, password) : null;
+  if (named) return named;
+  const found = await resolveLoginProvider(
     cfg,
     { explicit, username },
     discovery.enabled ? (domain) => discovery.discover(domain) : undefined,
     mxProviders ? (domain) => mx.hosts(domain) : undefined,
   );
-  // Servers the user named by hand for this address, with these credentials.
-  if (!found && !explicit && password !== undefined) found = manualFor(username, password);
   if (!found) {
     log.warn(
       { domain: emailDomain(username) ?? null, defaultProvider: cfg.defaultProvider, discovery: discovery.enabled },
@@ -231,14 +233,15 @@ const manualAddress = (username: string) => username.trim().toLowerCase();
 const manualTag = (username: string, password: string) =>
   credentialTag(cfg.vaultKey, { mech: "PLAIN", username: manualAddress(username), password });
 
+/** Servers named by hand are accepted (MANUAL_SERVERS=on). */
+const manualServersOn = /^(on|true|yes|1)$/i.test((process.env.MANUAL_SERVERS ?? "").trim());
+
 /** The servers the user named by hand for `username`, when they were proved with this password. */
 function manualFor(username: string, password: string): LoginProvider | null {
-  const row = store.manualLogin(manualAddress(username));
-  const stored = Buffer.from(row?.cred_tag ?? "");
-  const given = Buffer.from(manualTag(username, password));
-  if (!row || stored.length !== given.length || !crypto.timingSafeEqual(stored, given)) return null;
-  const provider = cfg.manual?.get(row.provider);
-  return provider ? { name: row.provider, provider: structuredClone(provider) } : null;
+  if (!manualServersOn) return null;
+  const name = store.manualLogin(manualAddress(username), manualTag(username, password));
+  const provider = name ? cfg.manual?.get(name) : undefined;
+  return provider ? { name: name!, provider: structuredClone(provider) } : null;
 }
 
 /** Load the hand-named providers kept by earlier logins. */
@@ -250,6 +253,20 @@ function loadManualProviders(): void {
   }
 }
 
+// How long each phase of a probe of hand-named servers may take.
+const MANUAL_PROBE_TIMEOUT_MS = 15_000;
+
+type ManualFailure = { ok: false; status: number; reason: string; outcome: "refused" | "error" };
+
+/** Why a connection to a hand-named server failed, as an answer; `service` is imap or smtp. */
+function manualFailure(service: "imap" | "smtp", e: unknown, refused: boolean): ManualFailure {
+  if (e instanceof DiscoveryRefusal && !/does not resolve|timed out/.test(e.message)) {
+    return { ok: false, status: 422, reason: `${service}_not_public`, outcome: "error" };
+  }
+  if (refused) return { ok: false, status: 401, reason: `${service}_refused`, outcome: "refused" };
+  return { ok: false, status: 502, reason: `${service}_unreachable`, outcome: "error" };
+}
+
 /**
  * Log in at servers the user named by hand: IMAP, then SMTP submission. The
  * IMAP session on success, else the answer to send. Nothing is kept here.
@@ -257,25 +274,33 @@ function loadManualProviders(): void {
 async function proveManual(
   servers: ManualServers,
   creds: Credentials,
-): Promise<{ ok: true; name: string; provider: ProviderConfig; probe: Awaited<ReturnType<typeof openImap>> } | { ok: false; status: number; reason: string; outcome: "refused" | "error" }> {
+): Promise<{ ok: true; name: string; provider: ProviderConfig; probe: Awaited<ReturnType<typeof openImap>> } | ManualFailure> {
   const { name, provider } = manualProvider(servers);
+  const allowed = cfg.discovery?.allowedHosts ?? [];
+  if (!hostAllowed(servers.imap.host, allowed) || !hostAllowed(servers.smtp.host, allowed)) {
+    return { ok: false, status: 422, reason: hostAllowed(servers.imap.host, allowed) ? "smtp_not_public" : "imap_not_public", outcome: "error" };
+  }
   let probe;
   try {
-    probe = await openImap({ provider, creds });
+    probe = await openImap({ provider, creds, timeoutMs: MANUAL_PROBE_TIMEOUT_MS });
   } catch (e) {
-    if (e instanceof DiscoveryRefusal) return { ok: false, status: 422, reason: "imap_not_public", outcome: "error" };
-    if (isCredentialRefusal(e)) return { ok: false, status: 401, reason: "imap_refused", outcome: "refused" };
-    log.warn({ ...imapErrorDetails(e), provider: name }, "hand-named IMAP server: no login");
-    return { ok: false, status: 502, reason: "imap_unreachable", outcome: "error" };
+    const failure = manualFailure("imap", e, isCredentialRefusal(e));
+    if (failure.outcome === "error") log.warn({ ...imapErrorDetails(e), provider: name }, "hand-named IMAP server: no login");
+    return failure;
+  }
+  // A PREAUTH greeting logs nobody in with the password: not a proof.
+  if (probe.authenticated === true) {
+    probe.close();
+    return { ok: false, status: 401, reason: "imap_refused", outcome: "error" };
   }
   try {
-    await verifySmtp(provider, creds);
+    await verifySmtp(provider, creds, MANUAL_PROBE_TIMEOUT_MS);
   } catch (e) {
-    probe.logout().catch(() => {});
-    if (e instanceof DiscoveryRefusal) return { ok: false, status: 422, reason: "smtp_not_public", outcome: "error" };
-    if ((e as { code?: unknown }).code === "EAUTH") return { ok: false, status: 401, reason: "smtp_refused", outcome: "refused" };
-    log.warn({ err: (e as Error).message, provider: name }, "hand-named SMTP server: no login");
-    return { ok: false, status: 502, reason: "smtp_unreachable", outcome: "error" };
+    probe.close();
+    const err = e as { code?: unknown; responseCode?: unknown; message?: string };
+    const failure = manualFailure("smtp", e, err.code === "EAUTH" && err.responseCode === 535);
+    if (failure.outcome === "error") log.warn({ err: err.message, provider: name }, "hand-named SMTP server: no login");
+    return failure;
   }
   return { ok: true, name, provider, probe };
 }
@@ -321,6 +346,7 @@ app.post("/api/login", async (req, reply) => {
     password: body.password,
     accessToken: body.accessToken,
   };
+  if (body.servers !== undefined && !manualServersOn) return reply.code(400).send({ error: "servers named by hand are off" });
   const servers = body.servers === undefined ? undefined : parseManualServers(body.servers);
   if (servers && "error" in servers) return reply.code(400).send({ error: servers.error });
   if (servers && (body.provider || creds.mech === "XOAUTH2" || !creds.password)) {
@@ -330,11 +356,12 @@ app.post("/api/login", async (req, reply) => {
 
   const gate = await logins.begin(req.ip, body.username);
   if (!gate.ok) return sendLimited(reply, gate);
-  let found = await loginProvider(body.username, body.provider, servers || creds.mech === "XOAUTH2" ? undefined : body.password);
+  let found: LoginProvider | null;
   let probe;
+  let named: { name: string; provider: ProviderConfig } | null = null;
   if (servers) {
     // Named by hand only where nothing else serves the address.
-    if (found) {
+    if (await loginProvider(body.username, body.provider)) {
       gate.finish("error");
       return reply.code(409).send({ error: "mail server known", reason: "mail_server_known" });
     }
@@ -343,15 +370,15 @@ app.post("/api/login", async (req, reply) => {
       gate.finish(proved.outcome);
       return reply.code(proved.status).send({ error: "auth failed", reason: proved.reason });
     }
-    store.saveManualLogin(manualAddress(body.username), manualTag(body.username, body.password!), proved.name, JSON.stringify(proved.provider));
-    cfg.manual?.set(proved.name, proved.provider);
     found = { name: proved.name, provider: proved.provider };
+    named = found;
     probe = proved.probe;
   } else {
+    found = await loginProvider(body.username, body.provider, creds.mech === "XOAUTH2" ? undefined : body.password);
     if (!found) {
       // Like a refused password: a caller can't probe domains without limit.
       gate.finish("refused");
-      return reply.code(401).send({ error: "auth failed", reason: "no_mail_server" });
+      return reply.code(401).send({ error: "auth failed", ...(manualServersOn ? { reason: "no_mail_server" } : {}) });
     }
     // verify by opening an IMAP session once
     try {
@@ -360,7 +387,8 @@ app.post("/api/login", async (req, reply) => {
       gate.finish(isCredentialRefusal(e) ? "refused" : "error");
       log.warn({ ...imapErrorDetails(e), provider: found.name }, "login IMAP probe failed");
       // The mail server's answer stays in the log: a caller without a session learns only that it failed.
-      return reply.code(401).send({ error: "auth failed" });
+      // Servers named by hand that now refuse the password: named again, like an address with none.
+      return reply.code(401).send({ error: "auth failed", ...(found.provider.manual ? { reason: "no_mail_server" } : {}) });
     }
   }
   gate.finish("accepted");
@@ -372,6 +400,19 @@ app.post("/api/login", async (req, reply) => {
   if (!signedIn.ok) {
     probe.logout().catch(() => {});
     return sendLimited(reply, signedIn);
+  }
+  // Kept only once the sign-in is recorded: a failure before keeps the old binding.
+  if (named) {
+    try {
+      store.saveManualLogin(manualAddress(body.username), manualTag(body.username, body.password!), named.name, JSON.stringify(named.provider));
+    } catch (e) {
+      probe.logout().catch(() => {});
+      log.warn({ err: (e as Error).message }, "could not keep the hand-named servers");
+      return reply.code(503).send({ error: "could not keep the servers" });
+    }
+    cfg.manual?.set(named.name, named.provider);
+    // A Basic login cached for this password went to the servers named before.
+    basicCache.delete(credentialTag(cfg.vaultKey, { mech: "PLAIN", username: body.username, password: body.password }));
   }
   const account = signedIn.account;
   // Reuse the probe as the account's pooled connection instead of logging out
@@ -1113,7 +1154,7 @@ async function basicLogin(
   const found = await loginProvider(username, undefined, password);
   if (!found) {
     gate.finish("refused");
-    return NO_MAIL_SERVER;
+    return manualServersOn ? NO_MAIL_SERVER : UNAUTHORIZED;
   }
   const { name: providerName, provider } = found;
   let probe;
@@ -1125,7 +1166,8 @@ async function basicLogin(
     // Credentials the server refused are no longer ones the proxy knows.
     if (refused) basicCache.delete(tag);
     log.warn({ err: (e as Error).message, provider: providerName, username }, "basic-auth IMAP probe failed");
-    return UNAUTHORIZED;
+    // Servers named by hand that now refuse the password: named again, like an address with none.
+    return refused && provider.manual ? NO_MAIL_SERVER : UNAUTHORIZED;
   }
   gate.finish("accepted");
   keepDiscovered(found);

@@ -283,10 +283,11 @@ CREATE TABLE IF NOT EXISTS manual_provider (
   saved_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS manual_login (
-  address  TEXT    PRIMARY KEY,
+  address  TEXT    NOT NULL,
   cred_tag TEXT    NOT NULL,
   provider TEXT    NOT NULL,
-  saved_at INTEGER NOT NULL
+  saved_at INTEGER NOT NULL,
+  PRIMARY KEY (address, cred_tag)
 );
 `;
 
@@ -485,16 +486,17 @@ export class Store {
       ).run(name, config, now);
       this.prep(
         `INSERT INTO manual_login(address, cred_tag, provider, saved_at) VALUES(?,?,?,?)
-         ON CONFLICT(address) DO UPDATE SET cred_tag = excluded.cred_tag, provider = excluded.provider, saved_at = excluded.saved_at`,
+         ON CONFLICT(address, cred_tag) DO UPDATE SET provider = excluded.provider, saved_at = excluded.saved_at`,
       ).run(address, tag, name, now);
     })();
   }
 
-  /** The hand-named servers serving `address`, and the tag of the credentials they serve it with. */
-  manualLogin(address: string): { cred_tag: string; provider: string } | undefined {
-    return this.prep(`SELECT cred_tag, provider FROM manual_login WHERE address = ?`).get(address) as
-      | { cred_tag: string; provider: string }
+  /** The key of the hand-named servers serving `address` with the credentials tagged `tag`. */
+  manualLogin(address: string, tag: string): string | undefined {
+    const row = this.prep(`SELECT provider FROM manual_login WHERE address = ? AND cred_tag = ?`).get(address, tag) as
+      | { provider: string }
       | undefined;
+    return row?.provider;
   }
 
   /** Every kept hand-named provider. */
