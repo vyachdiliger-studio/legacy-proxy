@@ -353,6 +353,7 @@ async function answers(entry: ServerEntry, ended: { done: boolean }): Promise<bo
     if (ended.done) return false;
     try {
       const { address } = await resolvePublicAddress(entry.host);
+      if (ended.done) return false;
       return await reachable(entry.host, address, entry.port, entry.security);
     } catch {
       return false;
@@ -589,7 +590,8 @@ app.post("/api/check-servers", async (req, reply) => {
       // No password was checked: an answer clears no failed login, finding nothing counts as one.
       outcome = Object.values(answer).some((list) => list?.includes("reachable")) ? "error" : "refused";
     } else if (Object.values(answer).every((list) => list?.includes("ok"))) {
-      outcome = "accepted";
+      // Accepted by a server the user named, not a sign-in here: no failed sign-in is cleared.
+      outcome = "error";
     }
     return answer;
   } finally {

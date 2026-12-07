@@ -596,9 +596,8 @@ per list; nothing more is dialled after that). A client can offer
 the usual names and ports this way and let the user check the one that
 answers. Nothing is kept. Duplicates are asked once, and at most 16
 connections to such servers run at once across all checks. One check takes
-one login slot and counts as a failed login unless every list had a server
-that accepted the login; a `find` clears no failed login, and counts as one
-when no server answered; an address a provider
+one login slot; it clears no failed login, and counts as one unless every
+list had a server that accepted the login (or, for `find`, answered); an address a provider
 serves is answered `409` with `mail_server_known`, and with `MANUAL_SERVERS`
 off the route is `404`.
 
