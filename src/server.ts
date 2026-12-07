@@ -1070,7 +1070,9 @@ async function authn(req: {
     // An entry left over from a validation that lapsed: this login re-validates
     // a signed-in client and takes a slot of the queue for those.
     const known = basicCache.lapsed(tag);
-    const runningKey = known ? tag : `${tag}\n${req.ip}`;
+    // Logins share a run only while they go to the same servers named by hand (or none).
+    const route = manualServersOn ? (manualRoute(username, password) ?? "") : "";
+    const runningKey = `${known ? tag : `${tag}\n${req.ip}`}\n${route}`;
     let running = basicLogins.get(runningKey);
     if (!running) {
       if (known) {
@@ -1140,7 +1142,10 @@ async function basicLogin(
   // Keep the validated connection: the JMAP request this auth is for will
   // need one immediately.
   pool.adopt(account, probe);
-  basicCache.set(tag, { accountId: account.id, gen: account.cred_gen, tag });
+  // Servers named by hand again while this login ran: not remembered for the new ones.
+  if (!provider.manual || manualRoute(username, password) === providerName) {
+    basicCache.set(tag, { accountId: account.id, gen: account.cred_gen, tag });
+  }
   return { ok: true, account, session: { gen: account.cred_gen, tag } };
 }
 
