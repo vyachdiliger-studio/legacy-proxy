@@ -20,7 +20,8 @@ export interface ScriptedImap {
   close(): Promise<void>;
 }
 
-export async function startScriptedImap(decide: ScriptedImap["decide"]): Promise<ScriptedImap> {
+/** With `preauth`, the server greets with PREAUTH: a session opens without any login. */
+export async function startScriptedImap(decide: ScriptedImap["decide"], options: { preauth?: boolean } = {}): Promise<ScriptedImap> {
   const state: ScriptedImap = { port: 0, attempts: [], decide, close: async () => {} };
   const sockets = new Set<net.Socket>();
   const server = net.createServer((sock) => {
@@ -42,7 +43,7 @@ export async function startScriptedImap(decide: ScriptedImap["decide"]): Promise
       else if (answer === "drop") sock.destroy();
       else send(`${tag} NO [AUTHENTICATIONFAILED] no`);
     };
-    send("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS IDLE] ready");
+    send(`* ${options.preauth ? "PREAUTH" : "OK"} [CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS IDLE] ready`);
     sock.on("data", (chunk) => {
       buf += chunk.toString("latin1");
       for (;;) {

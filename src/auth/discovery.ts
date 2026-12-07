@@ -556,38 +556,28 @@ export class ProviderDiscovery {
    * once, the first in order that passes is taken).
    */
   private async pick(candidates: Candidate[], reasons: string[], probe = false): Promise<Candidate | null> {
+    // Allowed, public, and with `probe` answering TLS for its name; why not goes to `reasons`.
+    const usable = async (c: Candidate): Promise<boolean> => {
+      if (!hostAllowed(c.host, this.config.allowedHosts)) {
+        reasons.push(`${c.host}: not in DISCOVERY_ALLOWED_HOSTS`);
+        return false;
+      }
+      try {
+        const target = await resolvePublicAddress(c.host, this.deps.lookup, this.opts.dnsTimeoutMs);
+        if (probe) await this.deps.probeTls(c.host, target.address, c.port);
+        return true;
+      } catch (e) {
+        reasons.push((e as Error).message);
+        return false;
+      }
+    };
+    // Guesses are all asked at once (each handshake takes time); the first in order that passes wins.
     if (probe) {
-      const passed = await Promise.all(
-        candidates.map(async (c) => {
-          if (!hostAllowed(c.host, this.config.allowedHosts)) {
-            reasons.push(`${c.host}: not in DISCOVERY_ALLOWED_HOSTS`);
-            return false;
-          }
-          try {
-            const target = await resolvePublicAddress(c.host, this.deps.lookup, this.opts.dnsTimeoutMs);
-            await this.deps.probeTls(c.host, target.address, c.port);
-            return true;
-          } catch (e) {
-            reasons.push((e as Error).message);
-            return false;
-          }
-        }),
-      );
+      const passed = await Promise.all(candidates.map(usable));
       const first = passed.indexOf(true);
       return first < 0 ? null : candidates[first]!;
     }
-    for (const c of candidates) {
-      if (!hostAllowed(c.host, this.config.allowedHosts)) {
-        reasons.push(`${c.host}: not in DISCOVERY_ALLOWED_HOSTS`);
-        continue;
-      }
-      try {
-        await resolvePublicAddress(c.host, this.deps.lookup, this.opts.dnsTimeoutMs);
-        return c;
-      } catch (e) {
-        reasons.push((e as Error).message);
-      }
-    }
+    for (const c of candidates) if (await usable(c)) return c;
     return null;
   }
 }

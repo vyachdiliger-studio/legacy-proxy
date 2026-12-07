@@ -60,11 +60,11 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
     log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
     return client;
   }
-  // With emitLogs, imapflow emits its log entries as "log" events (not in its
-  // typings): "User authenticated" follows a LOGIN or AUTHENTICATE it sent,
-  // while a PREAUTH greeting opens the session without one.
+  // With emitLogs, imapflow emits its log entries as "log" events: "User
+  // authenticated" follows a LOGIN or AUTHENTICATE it sent, while a PREAUTH
+  // greeting opens the session without one.
   let loggedIn = false;
-  (client as unknown as NodeJS.EventEmitter).on("log", (entry: { src?: string; msg?: string }) => {
+  client.on("log", (entry) => {
     if (entry.src === "auth" && entry.msg === "User authenticated") loggedIn = true;
   });
   let deadline: NodeJS.Timeout | undefined;

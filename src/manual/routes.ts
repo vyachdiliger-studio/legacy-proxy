@@ -11,17 +11,38 @@ const FIND_TIMEOUT_MS = 20_000;
 
 type Result = CheckResult | "reachable";
 
-/**
- * POST /api/check-servers: servers a user names by hand, checked before
- * they are named. `{ username, password, imap?: [server], smtp?: [server] }`,
- * one server each, is logged in at, each result ok, refused, unreachable or
- * not_public. `{ username, find: true, imap?: [...], smtp?: [...] }`, up to
- * MAX_FOUND each and no password, only asks each server whether it answers,
- * each result reachable, unreachable or not_public. Answers `{ imap?, smtp? }`
- * in the order given; duplicates are asked once; nothing is kept. One check
- * takes one login slot, clears no failed login, and counts as one unless
- * every list had a server that passed.
- */
+/** A check with the password: one server per service. A find: several, and no password. */
+type CheckBody =
+  | { find: false; username: string; password: string; lists: Partial<Record<Service, ServerEntry[]>> }
+  | { find: true; username: string; lists: Partial<Record<Service, ServerEntry[]>> };
+
+/** The body of a check when every field is as expected, else the error to answer 400 with. */
+function parseCheckBody(body: unknown, maxUsername: number, maxSecret: number): CheckBody | { error: string } {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return { error: "invalid request" };
+  const b = body as Record<string, unknown>;
+  if (b.find !== undefined && typeof b.find !== "boolean") return { error: "invalid request" };
+  const find = b.find === true;
+  if (typeof b.username !== "string" || !b.username || b.username.length > maxUsername) return { error: "invalid request" };
+  if (find ? b.password !== undefined : typeof b.password !== "string" || !b.password || b.password.length > maxSecret) {
+    return { error: "invalid request" };
+  }
+  const lists: Partial<Record<Service, ServerEntry[]>> = {};
+  for (const service of ["imap", "smtp"] as const) {
+    const raw = b[service];
+    if (raw === undefined) continue;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > (find ? MAX_FOUND : 1)) return { error: `invalid_${service}` };
+    const entries: ServerEntry[] = [];
+    for (const item of raw) {
+      const entry = parseServerEntry(item, service);
+      if ("error" in entry) return entry;
+      entries.push(entry);
+    }
+    lists[service] = entries;
+  }
+  if (!lists.imap && !lists.smtp) return { error: "invalid request" };
+  return find ? { find, username: b.username, lists } : { find, username: b.username, password: b.password as string, lists };
+}
+
 export async function registerManualRoutes(
   app: FastifyInstance,
   options: {
@@ -39,49 +60,32 @@ export async function registerManualRoutes(
   const { logins, allowedHosts } = options;
 
   app.post("/api/check-servers", async (req, reply) => {
-    const b = (req.body ?? {}) as Record<string, unknown>;
-    const { username, password } = b;
-    if (b.find !== undefined && typeof b.find !== "boolean") return reply.code(400).send({ error: "invalid request" });
-    const find = b.find === true;
-    if (typeof username !== "string" || !username || username.length > options.maxUsernameLength) {
-      return reply.code(400).send({ error: "invalid request" });
-    }
-    if (find ? password !== undefined : typeof password !== "string" || !password || password.length > options.maxSecretLength) {
-      return reply.code(400).send({ error: "invalid request" });
-    }
-    if (!find && options.bridgeSecret(password as string)) return reply.code(401).send({ error: "auth failed" });
-    const lists: Partial<Record<Service, ServerEntry[]>> = {};
-    for (const service of ["imap", "smtp"] as const) {
-      const raw = b[service];
-      if (raw === undefined) continue;
-      if (!Array.isArray(raw) || raw.length === 0 || raw.length > (find ? MAX_FOUND : 1)) {
-        return reply.code(400).send({ error: `invalid_${service}` });
-      }
-      const entries: ServerEntry[] = [];
-      for (const item of raw) {
-        const entry = parseServerEntry(item, service);
-        if ("error" in entry) return reply.code(400).send({ error: entry.error });
-        entries.push(entry);
-      }
-      lists[service] = entries;
-    }
-    if (!lists.imap && !lists.smtp) return reply.code(400).send({ error: "invalid request" });
+    const body = parseCheckBody(req.body, options.maxUsernameLength, options.maxSecretLength);
+    if ("error" in body) return reply.code(400).send({ error: body.error });
+    const { username, lists } = body;
+    if (!body.find && options.bridgeSecret(body.password)) return reply.code(401).send({ error: "auth failed" });
 
     const gate = await logins.begin(req.ip, username);
     if (!gate.ok) return options.sendLimited(reply, gate);
     let outcome: "refused" | "error" = "refused";
+    // A find stops at FIND_TIMEOUT_MS: what has not answered by then is unreachable, and nothing more is dialled.
     const timeUp = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const late = body.find
+      ? new Promise<"late">((resolve) => {
+          timer = setTimeout(() => resolve("late"), FIND_TIMEOUT_MS);
+        })
+      : null;
     try {
       if (await options.serves(username)) {
         outcome = "error";
         return reply.code(409).send({ error: "mail server known", reason: "mail_server_known" });
       }
-      const late = new Promise<"late">((resolve) => setTimeout(() => resolve("late"), FIND_TIMEOUT_MS).unref());
       const key = (e: ServerEntry) => `${e.host}:${e.port}:${e.security}`;
       const one = async (service: Service, e: ServerEntry): Promise<Result> => {
         if (!hostAllowed(e.host, allowedHosts)) return "not_public";
-        if (!find) return checkServer(service, e, { mech: "PLAIN", username, password: password as string }, allowedHosts);
-        const reached = await Promise.race([answers(e, allowedHosts, timeUp.signal), late]);
+        if (!body.find) return checkServer(service, e, { mech: "PLAIN", username, password: body.password }, allowedHosts);
+        const reached = await Promise.race([answers(e, allowedHosts, timeUp.signal), late!]);
         return reached === true ? "reachable" : "unreachable";
       };
       const answer: Partial<Record<Service, Result[]>> = {};
@@ -96,9 +100,10 @@ export async function registerManualRoutes(
         }),
       );
       // Passed by servers the user named, not a sign-in here: no failed sign-in is cleared.
-      if (Object.values(answer).every((list) => list?.includes(find ? "reachable" : "ok"))) outcome = "error";
+      if (Object.values(answer).every((list) => list?.includes(body.find ? "reachable" : "ok"))) outcome = "error";
       return answer;
     } finally {
+      clearTimeout(timer);
       timeUp.abort();
       gate.finish(outcome);
     }

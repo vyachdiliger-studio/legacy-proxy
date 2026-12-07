@@ -15,7 +15,7 @@ import { MxLookup } from "./auth/mx.js";
 import { ManualBindings } from "./manual/bindings.js";
 import { proveServers } from "./manual/probe.js";
 import { registerManualRoutes } from "./manual/routes.js";
-import { parseManualServers } from "./manual/servers.js";
+import { MANUAL_PREFIX, parseManualServers } from "./manual/servers.js";
 import { sealCredentials, openCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
 import {
   credentialTag,
@@ -56,10 +56,13 @@ const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
 // Mail servers of email domains providers.json does not list, when DISCOVERY
 // is set. Those a login proved were kept in the database and serve their
 // accounts again after a restart.
-const discovery = new ProviderDiscovery(cfg.discovery ?? { sources: [], allowedHosts: [] });
-if (discovery.enabled) loadDiscoveredProviders();
-// MX records of email domains, for providers with `mxDomains` (auth/mx.ts).
+// MX records of email domains, for providers with `mxDomains` (auth/mx.ts) and
+// discovery's `mx` source: one cache for both.
 const mx = new MxLookup();
+const discovery = new ProviderDiscovery(cfg.discovery ?? { sources: [], allowedHosts: [] }, {
+  mxHosts: (domain) => mx.hosts(domain),
+});
+if (discovery.enabled) loadDiscoveredProviders();
 const mxProviders = Object.values(cfg.providers).some((p) => p?.mxDomains?.length);
 // Mail servers users name by hand (manual/), with MANUAL_SERVERS on. Those a
 // login proved were kept in the database; with it off they are not loaded.
@@ -236,6 +239,12 @@ async function loginProvider(username: string, explicit?: string, password?: str
   return found;
 }
 
+/** The key of the servers named by hand that `username` and this password go to now, if any. */
+function manualRoute(username: string, password: string): string | null {
+  const bound = manual.find(username, password);
+  return bound && bound !== "blocked" ? bound.name : null;
+}
+
 /** After a login a discovered provider served succeeded: keep it for the domain's accounts. */
 function keepDiscovered(found: LoginProvider): void {
   const discovered = found.provider.discovered;
@@ -302,7 +311,8 @@ app.post("/api/login", async (req, reply) => {
     if (!proved.ok) {
       // Every failed attempt counts, an unreachable server too: naming servers can't probe hosts without limit.
       gate.finish("refused");
-      return reply.code(proved.status).send({ error: "auth failed", reason: proved.reason });
+      const status = { refused: 401, not_public: 422, unreachable: 502 }[proved.outcome];
+      return reply.code(status).send({ error: "auth failed", reason: `${proved.service}_${proved.outcome}` });
     }
     found = { name: proved.name, provider: proved.provider };
     named = found;
@@ -1049,8 +1059,10 @@ async function authn(req: {
       const held = before ? await holdForCheck(before, cached.tag) : null;
       if (held) return held;
       const account = store.getAccountById(cached.accountId);
-      // A login validated under an older credential generation is asked again.
-      if (account && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by)) {
+      // A login validated under an older credential generation is asked again, and so is one at servers named
+      // by hand that this address and password are no longer bound to (named again since, in any spelling).
+      const stillBound = !account?.kind.startsWith(MANUAL_PREFIX) || manualRoute(username, password) === account.kind;
+      if (account && stillBound && generationValid(cached.gen, cached.tag, account.cred_gen, account.cred_rotated_by)) {
         return { ok: true, account, session: { gen: cached.gen, tag: cached.tag } };
       }
       basicCache.delete(tag);

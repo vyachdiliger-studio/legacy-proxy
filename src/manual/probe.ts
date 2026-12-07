@@ -20,11 +20,11 @@ const MAX_DIALS = 16;
 export type Service = "imap" | "smtp";
 /** What a check of one server found. */
 export type CheckResult = "ok" | "refused" | "unreachable" | "not_public";
-/** Why named servers can't be used, as the answer to send. */
+/** Which named server can't be used, and why. */
 export interface ProbeFailure {
   ok: false;
-  status: 401 | 422 | 502;
-  reason: string;
+  service: Service;
+  outcome: Exclude<CheckResult, "ok">;
 }
 
 let dials = 0;
@@ -43,16 +43,13 @@ async function withDial<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The answer for a failed connection to a named server. */
-function failure(service: Service, e: unknown): ProbeFailure {
+/** Why a connection to a named server failed. */
+function outcomeOf(service: Service, e: unknown): ProbeFailure["outcome"] {
   const err = e as { preauth?: unknown; code?: unknown; responseCode?: unknown };
+  if (e instanceof DiscoveryRefusal && !/does not resolve|timed out/.test(e.message)) return "not_public";
   // A greeting that lets anyone in proves nothing about the password: refused as well.
   const refused = service === "imap" ? !!err.preauth || isCredentialRefusal(e) : err.code === "EAUTH" && err.responseCode === 535;
-  if (e instanceof DiscoveryRefusal && !/does not resolve|timed out/.test(e.message)) {
-    return { ok: false, status: 422, reason: `${service}_not_public` };
-  }
-  if (refused) return { ok: false, status: 401, reason: `${service}_refused` };
-  return { ok: false, status: 502, reason: `${service}_unreachable` };
+  return refused ? "refused" : "unreachable";
 }
 
 /**
@@ -66,24 +63,24 @@ export async function proveServers(
   allowedHosts: string[],
 ): Promise<{ ok: true; name: string; provider: ProviderConfig; session: ImapFlow } | ProbeFailure> {
   for (const service of ["imap", "smtp"] as const) {
-    if (!hostAllowed(servers[service].host, allowedHosts)) return { ok: false, status: 422, reason: `${service}_not_public` };
+    if (!hostAllowed(servers[service].host, allowedHosts)) return { ok: false, service, outcome: "not_public" };
   }
   const { name, provider } = manualProvider(servers);
   let session: ImapFlow;
   try {
     session = await withDial(() => openImap({ provider, creds, timeoutMs: PROBE_TIMEOUT_MS }));
   } catch (e) {
-    const failed = failure("imap", e);
-    if (failed.status !== 401) log.warn({ ...imapErrorDetails(e), provider: name }, "hand-named IMAP server: no login");
-    return failed;
+    const outcome = outcomeOf("imap", e);
+    if (outcome !== "refused") log.warn({ ...imapErrorDetails(e), provider: name }, "hand-named IMAP server: no login");
+    return { ok: false, service: "imap", outcome };
   }
   try {
     await withDial(() => verifySmtp(provider, creds, PROBE_TIMEOUT_MS));
   } catch (e) {
     session.close();
-    const failed = failure("smtp", e);
-    if (failed.status !== 401) log.warn({ err: (e as Error).message, provider: name }, "hand-named SMTP server: no login");
-    return failed;
+    const outcome = outcomeOf("smtp", e);
+    if (outcome !== "refused") log.warn({ err: (e as Error).message, provider: name }, "hand-named SMTP server: no login");
+    return { ok: false, service: "smtp", outcome };
   }
   return { ok: true, name, provider, session };
 }
@@ -99,8 +96,7 @@ export async function checkServer(service: Service, entry: ServerEntry, creds: C
     });
     return "ok";
   } catch (e) {
-    const { status } = failure(service, e);
-    return status === 422 ? "not_public" : status === 401 ? "refused" : "unreachable";
+    return outcomeOf(service, e);
   }
 }
 
