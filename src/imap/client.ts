@@ -8,7 +8,11 @@ import { log } from "../util/log.js";
 export interface ImapConnOpts {
   provider: ProviderConfig;
   creds: Credentials;
-  /** Connect, greeting and socket timeouts, for a probe of servers a user named (auth/manual.ts). */
+  /**
+   * For a probe of servers a user named (auth/manual.ts): the whole connect
+   * and login must end within this time, and a PREAUTH greeting (a session
+   * without the password checked) is refused.
+   */
   timeoutMs?: number;
 }
 
@@ -47,8 +51,32 @@ export async function openImap(opts: ImapConnOpts): Promise<ImapFlow> {
   client.on("error", (err: unknown) => {
     log.debug({ host: provider.imap.host, ...imapErrorDetails(err) }, "imap connection error");
   });
-  await client.connect();
-  log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
+  if (!opts.timeoutMs) {
+    await client.connect();
+    log.debug({ host: provider.imap.host, mech: creds.mech }, "imap connected");
+    return client;
+  }
+  // imapflow answers PREAUTH through this method, looked up at the greeting.
+  let preauth = false;
+  const viaGreeting = client as unknown as { initialPREAUTH: (...args: unknown[]) => unknown };
+  const initialPREAUTH = viaGreeting.initialPREAUTH.bind(client);
+  viaGreeting.initialPREAUTH = (...args: unknown[]) => {
+    preauth = true;
+    return initialPREAUTH(...args);
+  };
+  const deadline = setTimeout(() => client.close(), opts.timeoutMs);
+  try {
+    await client.connect();
+  } catch (e) {
+    client.close();
+    throw e;
+  } finally {
+    clearTimeout(deadline);
+  }
+  if (preauth) {
+    client.close();
+    throw Object.assign(new Error("PREAUTH greeting: the password was not checked"), { authenticationFailed: true, preauth: true });
+  }
   return client;
 }
 

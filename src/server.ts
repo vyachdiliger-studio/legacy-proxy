@@ -55,6 +55,8 @@ const store = openOrExit(() => new Store(cfg.dataDir, cfg.vaultKey));
 // Mail servers of email domains providers.json does not list, when DISCOVERY
 // is set. Those a login proved were kept in the database and serve their
 // accounts again after a restart.
+/** Servers named by hand are accepted (MANUAL_SERVERS=on). */
+const manualServersOn = /^(on|true|yes|1)$/i.test((process.env.MANUAL_SERVERS ?? "").trim());
 const discovery = new ProviderDiscovery(cfg.discovery ?? { sources: [], allowedHosts: [] });
 loadManualProviders();
 // MX records of email domains, for providers with `mxDomains` (auth/mx.ts).
@@ -233,9 +235,6 @@ const manualAddress = (username: string) => username.trim().toLowerCase();
 const manualTag = (username: string, password: string) =>
   credentialTag(cfg.vaultKey, { mech: "PLAIN", username: manualAddress(username), password });
 
-/** Servers named by hand are accepted (MANUAL_SERVERS=on). */
-const manualServersOn = /^(on|true|yes|1)$/i.test((process.env.MANUAL_SERVERS ?? "").trim());
-
 /** The servers the user named by hand for `username`, when they were proved with this password. */
 function manualFor(username: string, password: string): LoginProvider | null {
   if (!manualServersOn) return null;
@@ -244,10 +243,17 @@ function manualFor(username: string, password: string): LoginProvider | null {
   return provider ? { name: name!, provider: structuredClone(provider) } : null;
 }
 
-/** Load the hand-named providers kept by earlier logins. */
+/**
+ * Load the hand-named providers kept by earlier logins, checked against
+ * today's rules. With MANUAL_SERVERS off none are loaded: their accounts
+ * fail (Unknown provider) rather than reach anything else.
+ */
 function loadManualProviders(): void {
+  if (!manualServersOn) return;
+  const allowed = cfg.discovery?.allowedHosts ?? [];
   for (const row of store.manualProviders()) {
-    const p = storedManualProvider(row.name, row.config);
+    const stored = storedManualProvider(row.name, row.config);
+    const p = stored && hostAllowed(stored.imap.host, allowed) && hostAllowed(stored.smtp.host, allowed) ? stored : null;
     if (p) cfg.manual?.set(row.name, p);
     else log.warn({ provider: row.name }, "kept hand-named servers no longer pass the checks; not used");
   }
@@ -284,14 +290,11 @@ async function proveManual(
   try {
     probe = await openImap({ provider, creds, timeoutMs: MANUAL_PROBE_TIMEOUT_MS });
   } catch (e) {
+    // A PREAUTH greeting logs nobody in with the password: not a proof, and not a wrong password either.
+    if ((e as { preauth?: unknown }).preauth) return { ok: false, status: 401, reason: "imap_refused", outcome: "error" };
     const failure = manualFailure("imap", e, isCredentialRefusal(e));
     if (failure.outcome === "error") log.warn({ ...imapErrorDetails(e), provider: name }, "hand-named IMAP server: no login");
     return failure;
-  }
-  // A PREAUTH greeting logs nobody in with the password: not a proof.
-  if (probe.authenticated === true) {
-    probe.close();
-    return { ok: false, status: 401, reason: "imap_refused", outcome: "error" };
   }
   try {
     await verifySmtp(provider, creds, MANUAL_PROBE_TIMEOUT_MS);

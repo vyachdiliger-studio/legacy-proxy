@@ -18,17 +18,17 @@ vi.mock("imapflow", () => ({
       imapOptions.push(opts);
     }
     on() {}
-    authenticated: unknown = false;
+    initialPREAUTH() {}
     async connect() {
+      // Like imapflow: a PREAUTH greeting goes through initialPREAUTH, no LOGIN is sent.
       if (this.opts.servername === "preauth.example") {
-        this.authenticated = true;
+        (this as unknown as { initialPREAUTH: () => void }).initialPREAUTH();
         return;
       }
       if (this.opts.servername === "down.example.net") throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
       if ((this.opts.auth as { pass?: string }).pass !== "pw") {
         throw Object.assign(new Error("Authentication failed"), { authenticationFailed: true });
       }
-      this.authenticated = "ann";
     }
     async logout() {}
     close() {}
@@ -43,7 +43,7 @@ vi.mock("nodemailer/lib/smtp-connection/index.js", () => ({
     constructor(private opts: Record<string, unknown>) {
       smtpOptions.push(opts);
     }
-    once() {}
+    on() {}
     connect(done: () => void) {
       setImmediate(done);
     }

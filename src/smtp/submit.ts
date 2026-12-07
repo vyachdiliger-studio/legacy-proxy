@@ -27,6 +27,8 @@ async function smtpTransport(provider: ProviderConfig, creds: Credentials) {
     port: provider.smtp.port,
     secure,
     requireTLS: starttls,
+    // Servers a user named log in on every submission, advertised or not.
+    ...(provider.manual ? { forceAuth: true } : {}),
     auth: creds.mech === "XOAUTH2" && creds.accessToken
       ? { type: "OAuth2", user, accessToken: creds.accessToken }
       : { user, pass: creds.password ?? "" },
@@ -53,16 +55,20 @@ export async function verifySmtp(provider: ProviderConfig, creds: Credentials, t
     greetingTimeout: timeoutMs,
     socketTimeout: timeoutMs,
   });
-  const deadline = setTimeout(() => conn.close(), timeoutMs * 2);
+  let deadline: NodeJS.Timeout | undefined;
   try {
+    // One outcome: the login, an error at any point, or the deadline.
     await new Promise<void>((resolve, reject) => {
-      conn.once("error", reject);
-      conn.connect(() => resolve());
+      deadline = setTimeout(() => reject(Object.assign(new Error("SMTP check timed out"), { code: "ETIMEDOUT" })), timeoutMs * 2);
+      conn.on("error", reject);
+      conn.connect(() => {
+        conn.login({ user: loginName(provider.smtp, creds.username), pass: creds.password ?? "" }, (err) => {
+          if (err) reject(err);
+          else if (!conn.authenticated) reject(Object.assign(new Error("SMTP server did not authenticate"), { code: "EAUTH" }));
+          else resolve();
+        });
+      });
     });
-    await new Promise<void>((resolve, reject) => {
-      conn.login({ user: loginName(provider.smtp, creds.username), pass: creds.password ?? "" }, (err) => (err ? reject(err) : resolve()));
-    });
-    if (!conn.authenticated) throw Object.assign(new Error("SMTP server did not authenticate"), { code: "EAUTH" });
   } finally {
     clearTimeout(deadline);
     conn.close();
