@@ -588,15 +588,17 @@ Before that, a client may check servers, without naming them:
 above) logs in at each at once and answers `{ "imap": [result], "smtp":
 [result] }` in the same order, a result being `ok`, `refused` (the server
 refused the password, or let anyone in without it), `unreachable` or
-`not_public`. With `"find": true` the lists are candidates in order: every
-one is first asked without any credential (a TLS handshake with a valid
-certificate, or a connection for STARTTLS), and the password goes only to
-those that answer, one at a time, until one accepts it; the rest are
-`skipped`. Nothing is kept. Duplicates are checked once, and at most 16
+`not_public`. With `"find": true` and no password, nothing is logged in at:
+each server is only asked whether it answers (a TLS handshake with a valid
+certificate, or a connection for STARTTLS), the results being `reachable`,
+`unreachable` or `not_public`, within 20 seconds in all. A client can offer
+the usual names and ports this way and let the user check the one that
+answers. Nothing is kept. Duplicates are asked once, and at most 16
 connections to such servers run at once across all checks. One check takes
 one login slot and counts as a failed login unless every list had a server
-that accepted the login; an address a provider serves is answered `409` with
-`mail_server_known`, and with `MANUAL_SERVERS` off the route is `404`.
+that accepted the login (or answered, for `find`); an address a provider
+serves is answered `409` with `mail_server_known`, and with `MANUAL_SERVERS`
+off the route is `404`.
 
 What a user names is untrusted, as with discovery:
 

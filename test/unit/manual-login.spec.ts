@@ -216,18 +216,18 @@ describe("servers named by hand", () => {
     expect((await check({ username: "cat@own.example", password: "pw", imap: [{ ...own.imap, port: 22 }] })).statusCode).toBe(400);
     expect((await check({ username: "cat@own.example", password: "pw", imap: Array(7).fill(own.imap) })).statusCode).toBe(400);
     expect((await check({ username: "a@posteo.de", password: "pw", imap: [own.imap] })).statusCode).toBe(409);
-    // find: asked without the password first, the password only to those that answer, in order, until one works.
+    // find: no password at all, only whether each server answers.
     imapOptions.length = 0;
-    reached.length = 0;
+    smtpOptions.length = 0;
     const find = await check({
       username: "cat@own.example",
-      password: "pw",
       find: true,
-      imap: [{ host: "imap.nothere.example", port: 993, security: "ssl" }, { host: "down.example.net", port: 993, security: "ssl" }, own.imap, { ...own.imap, port: 143, security: "starttls" }],
-      smtp: [{ host: "smtp.wrong.example", port: 465, security: "ssl" }, own.smtp, own.smtp],
+      imap: [{ host: "imap.nothere.example", port: 993, security: "ssl" }, own.imap, { host: "intranet.example", port: 993, security: "ssl" }],
+      smtp: [own.smtp, own.smtp],
     });
-    expect(find.json()).toEqual({ imap: ["unreachable", "unreachable", "ok", "skipped"], smtp: ["refused", "ok", "ok"] });
-    expect(imapOptions.map((o) => o.servername)).toEqual(["down.example.net", "imap.own.example"]);
+    expect(find.json()).toEqual({ imap: ["unreachable", "reachable", "unreachable"], smtp: ["reachable", "reachable"] });
+    expect([imapOptions, smtpOptions]).toEqual([[], []]);
+    expect((await check({ username: "cat@own.example", password: "pw", find: true, imap: [own.imap] })).statusCode).toBe(400);
     // Checked, not named: the address still has no mail server.
     const session = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("cat@own.example", "pw") } });
     expect([session.statusCode, session.json().reason]).toEqual([401, "no_mail_server"]);

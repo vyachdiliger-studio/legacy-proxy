@@ -333,13 +333,15 @@ const MAX_MANUAL_DIALS = 16;
 let manualDials = 0;
 const dialQueue: (() => void)[] = [];
 async function withDial<T>(fn: () => Promise<T>): Promise<T> {
-  if (manualDials >= MAX_MANUAL_DIALS) await new Promise<void>((resolve) => dialQueue.push(resolve));
-  manualDials++;
+  // A free connection is taken at once; else the one released is handed straight to the next waiter.
+  if (manualDials < MAX_MANUAL_DIALS) manualDials++;
+  else await new Promise<void>((resolve) => dialQueue.push(resolve));
   try {
     return await fn();
   } finally {
-    manualDials--;
-    dialQueue.shift()?.();
+    const next = dialQueue.shift();
+    if (next) next();
+    else manualDials--;
   }
 }
 
@@ -376,6 +378,9 @@ async function loginAt(service: "imap" | "smtp", entry: ServerEntry, creds: Cred
     return failure.status === 422 ? "not_public" : failure.status === 401 ? "refused" : "unreachable";
   }
 }
+
+// How long a find may ask its servers whether they answer, in all.
+const FIND_TIMEOUT_MS = 20_000;
 
 // At most this many servers per service in one check (/api/check-servers).
 const MAX_CHECKED_SERVERS = 6;
@@ -505,24 +510,28 @@ app.post("/api/login", async (req, reply) => {
 });
 
 // Servers a user names by hand, checked before they are named
-// (MANUAL_SERVERS=on): { username, password, imap?: [server], smtp?: [server],
-// find? }, at most MAX_CHECKED_SERVERS each (duplicates dropped). Without
-// `find` every server is logged in at, at once. With `find: true` the servers
-// are candidates in order: all are first asked without any credential (TLS
-// handshake, or a connection for STARTTLS), and the password goes only to
-// those that answer, one at a time, until one accepts it. Answers
-// { imap?: [result], smtp?: [result] } in the order given, a result being ok,
-// refused, unreachable, not_public or skipped (find: not tried after a
-// server worked). Nothing is kept. One check takes one login slot and counts
-// as a failed login unless every list had a server that accepted the login.
+// (MANUAL_SERVERS=on): { username, password, imap?: [server], smtp?: [server] },
+// at most MAX_CHECKED_SERVERS each (duplicates once): logged in at, all at
+// once, each result ok, refused (the password, or let in without it),
+// unreachable or not_public. With `find: true` instead of the password, no
+// credential is sent at all: each server is only asked whether it answers (a
+// TLS handshake with a valid certificate, or a connection for STARTTLS),
+// each result reachable, unreachable or not_public, within 20 seconds in all;
+// the client then checks the one the user picks. Answers { imap?: [result],
+// smtp?: [result] } in the order given. Nothing is kept. One check takes one
+// login slot and counts as a failed login unless every list had a server
+// that accepted the login (or, for find, answered).
 app.post("/api/check-servers", async (req, reply) => {
   if (!manualServersOn) return reply.code(404).send({ error: "not found" });
   const b = (req.body ?? {}) as Record<string, unknown>;
   const { username, password } = b;
-  if (typeof username !== "string" || !username || username.length > MAX_USERNAME_LENGTH) return reply.code(400).send({ error: "invalid request" });
-  if (typeof password !== "string" || !password || password.length > MAX_SECRET_LENGTH) return reply.code(400).send({ error: "invalid request" });
+  const find = b.find === true;
   if (b.find !== undefined && typeof b.find !== "boolean") return reply.code(400).send({ error: "invalid request" });
-  if (bridgeSecretOffered(password)) return reply.code(401).send({ error: "auth failed" });
+  if (typeof username !== "string" || !username || username.length > MAX_USERNAME_LENGTH) return reply.code(400).send({ error: "invalid request" });
+  if (find ? password !== undefined : typeof password !== "string" || !password || password.length > MAX_SECRET_LENGTH) {
+    return reply.code(400).send({ error: "invalid request" });
+  }
+  if (!find && bridgeSecretOffered(password as string)) return reply.code(401).send({ error: "auth failed" });
   const lists: Partial<Record<"imap" | "smtp", ServerEntry[]>> = {};
   for (const service of ["imap", "smtp"] as const) {
     const raw = b[service];
@@ -546,36 +555,31 @@ app.post("/api/check-servers", async (req, reply) => {
       outcome = "error";
       return reply.code(409).send({ error: "mail server known", reason: "mail_server_known" });
     }
-    const creds: Credentials = { mech: "PLAIN", username, password };
     const key = (e: ServerEntry) => `${e.host}:${e.port}:${e.security}`;
-    const answer: Partial<Record<"imap" | "smtp", (CheckResult | "skipped")[]>> = {};
+    type Result = CheckResult | "reachable";
+    const answer: Partial<Record<"imap" | "smtp", Result[]>> = {};
+    const allowed = cfg.discovery?.allowedHosts ?? [];
+    const deadline = (ms: number) => new Promise<"late">((resolve) => setTimeout(() => resolve("late"), ms).unref());
     await Promise.all(
       (["imap", "smtp"] as const).map(async (service) => {
         const entries = lists[service];
         if (!entries) return;
-        // Each distinct server once.
         const distinct = [...new Map(entries.map((e) => [key(e), e])).values()];
-        const results = new Map<string, CheckResult | "skipped">();
-        if (b.find) {
-          const answered = await Promise.all(distinct.map((e) => answers(e)));
-          let found = false;
-          for (const [i, e] of distinct.entries()) {
-            if (found) results.set(key(e), "skipped");
-            else if (!answered[i]) results.set(key(e), hostAllowed(e.host, cfg.discovery?.allowedHosts ?? []) ? "unreachable" : "not_public");
-            else {
-              const r = await checkServer(service, e, creds);
-              results.set(key(e), r);
-              found = r === "ok";
-            }
-          }
-        } else {
-          const checked = await Promise.all(distinct.map((e) => checkServer(service, e, creds)));
-          distinct.forEach((e, i) => results.set(key(e), checked[i]!));
-        }
+        const checked: Result[] = find
+          ? await Promise.all(
+              distinct.map(async (e) => {
+                if (!hostAllowed(e.host, allowed)) return "not_public" as const;
+                const reached = await Promise.race([answers(e), deadline(FIND_TIMEOUT_MS)]);
+                return reached === true ? ("reachable" as const) : ("unreachable" as const);
+              }),
+            )
+          : await Promise.all(distinct.map((e) => checkServer(service, e, { mech: "PLAIN", username, password: password as string })));
+        const results = new Map(distinct.map((e, i) => [key(e), checked[i]!]));
         answer[service] = entries.map((e) => results.get(key(e))!);
       }),
     );
-    if (Object.values(answer).every((list) => list?.includes("ok"))) outcome = "accepted";
+    const good = find ? "reachable" : "ok";
+    if (Object.values(answer).every((list) => list?.includes(good))) outcome = "accepted";
     return answer;
   } finally {
     gate.finish(outcome);
