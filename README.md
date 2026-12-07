@@ -1314,7 +1314,9 @@ src/
   sieve/           ManageSieve client, vacation script generator
   carddav/         CardDAV client + vCard / JSContact translation
   push/            PushDispatcher (SSE + relay fan-out), PushIdleManager
-  auth/            session tokens, AES-256-GCM credential vault, providers
+  auth/            session tokens, AES-256-GCM credential vault, providers,
+                   discovery, MX lookup
+  manual/          mail servers users name by hand: checks, bindings, routes
   mapping/         IMAP <-> JMAP id/blobId codecs, flag map, body structure,
                    MIME builder
   state/           SQLite store, opaque state strings, change log

@@ -51,7 +51,7 @@ export interface ProviderConfig {
    */
   discovered?: { domain: string; source: DiscoverySource };
   /**
-   * Set on servers a user named by hand (auth/manual.ts), never in
+   * Set on servers a user named by hand (manual/servers.ts), never in
    * providers.json. Connected to like a discovered provider: the host is
    * resolved and checked at every connect.
    */
@@ -92,7 +92,7 @@ export interface AppConfig {
    * key from here; the server fills it from the database at start.
    */
   discovered?: Map<string, ProviderConfig>;
-  /** Servers users named by hand (auth/manual.ts), by their `manual:<hash>` key; filled from the database at start. */
+  /** Servers users named by hand (manual/servers.ts), by their `manual:<hash>` key; filled from the database at start. */
   manual?: Map<string, ProviderConfig>;
   limits: {
     maxConcurrentRequests: number;

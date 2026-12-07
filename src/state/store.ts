@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS discovered_provider (
   saved_at INTEGER NOT NULL
 );
 
--- Servers a user named by hand (auth/manual.ts), by their manual:<hash> key,
+-- Servers a user named by hand (manual/servers.ts), by their manual:<hash> key,
 -- and which of them serves an address: only with the credentials (their tag)
 -- a login there proved.
 CREATE TABLE IF NOT EXISTS manual_provider (

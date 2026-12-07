@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { manualProvider, parseManualServers, storedManualProvider } from "../../src/auth/manual.js";
+import { manualProvider, parseManualServers, storedManualProvider } from "../../src/manual/servers.js";
 
 const imapOptions: Record<string, unknown>[] = [];
 vi.mock("imapflow", () => ({
@@ -17,18 +17,18 @@ vi.mock("imapflow", () => ({
     constructor(private opts: Record<string, unknown>) {
       imapOptions.push(opts);
     }
-    on() {}
-    initialPREAUTH() {}
+    private listeners: Record<string, ((entry: unknown) => void)[]> = {};
+    on(event: string, fn: (entry: unknown) => void) {
+      (this.listeners[event] ??= []).push(fn);
+    }
     async connect() {
-      // Like imapflow: a PREAUTH greeting goes through initialPREAUTH, no LOGIN is sent.
-      if (this.opts.servername === "preauth.example") {
-        (this as unknown as { initialPREAUTH: () => void }).initialPREAUTH();
-        return;
-      }
+      // Like imapflow with emitLogs: "User authenticated" after a LOGIN, nothing after a PREAUTH greeting.
+      if (this.opts.servername === "preauth.example") return;
       if (this.opts.servername === "down.example.net") throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
       if ((this.opts.auth as { pass?: string }).pass !== "pw") {
         throw Object.assign(new Error("Authentication failed"), { authenticationFailed: true });
       }
+      for (const fn of this.listeners.log ?? []) fn({ src: "auth", msg: "User authenticated" });
     }
     async logout() {}
     close() {}
@@ -88,7 +88,7 @@ vi.mock("node:dns/promises", () => {
 // Which servers answer without a credential (the first step of find).
 const reachableHosts = new Set(["imap.own.example", "smtp.own.example", "smtp.wrong.example", "down.example.net"]);
 const reached: string[] = [];
-vi.mock("../../src/auth/reach.js", () => ({
+vi.mock("../../src/manual/reach.js", () => ({
   reachable: async (host: string) => {
     reached.push(host);
     return reachableHosts.has(host);

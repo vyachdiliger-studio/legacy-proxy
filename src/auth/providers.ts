@@ -1,7 +1,7 @@
 import net from "node:net";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
 import { mxDomain, providerForMx } from "./mx.js";
-import { MANUAL_PREFIX } from "./manual.js";
+import { MANUAL_PREFIX } from "../manual/servers.js";
 
 export type ProviderService = "imap" | "smtp" | "sieve" | "carddav";
 
