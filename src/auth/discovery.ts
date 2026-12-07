@@ -629,7 +629,7 @@ export function storedDiscoveredProvider(domain: string, json: string, config: D
 }
 
 /**
- * Where to connect for one service of `provider`. For a discovered provider
+ * Where to connect for one service of `provider`. For a discovered or hand-named provider
  * the host is resolved and checked again now, and the connection goes to the
  * checked address with the host name as TLS server name, so the name can't
  * point somewhere else between the check and the connect. A configured
@@ -640,7 +640,7 @@ export async function connectHost(
   entry: { host: string },
   lookup?: LookupAll,
 ): Promise<{ host: string; servername?: string }> {
-  if (!provider.discovered) return { host: entry.host };
+  if (!provider.discovered && !provider.manual) return { host: entry.host };
   const { address } = await resolvePublicAddress(entry.host, lookup);
   return { host: address, servername: entry.host };
 }

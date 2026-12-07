@@ -1,0 +1,196 @@
+// Mail servers named by hand at /api/login for an address no provider serves:
+// proved at IMAP and SMTP, kept for that address and those credentials only,
+// used by HTTP Basic logins after that and after a restart. imapflow,
+// nodemailer and DNS are replaced by recorders; nothing leaves the machine.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import type { FastifyInstance } from "fastify";
+import { manualProvider, parseManualServers, storedManualProvider } from "../../src/auth/manual.js";
+
+const imapOptions: Record<string, unknown>[] = [];
+vi.mock("imapflow", () => ({
+  ImapFlow: class {
+    constructor(private opts: Record<string, unknown>) {
+      imapOptions.push(opts);
+    }
+    on() {}
+    async connect() {
+      if (this.opts.servername === "down.example.net") throw Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
+      if ((this.opts.auth as { pass?: string }).pass !== "pw") {
+        throw Object.assign(new Error("Authentication failed"), { authenticationFailed: true });
+      }
+    }
+    async logout() {}
+    close() {}
+  },
+}));
+
+const smtpOptions: Record<string, unknown>[] = [];
+vi.mock("nodemailer", () => ({
+  default: {
+    createTransport: (opts: Record<string, unknown>) => {
+      smtpOptions.push(opts);
+      return {
+        verify: async () => {
+          if ((opts.auth as { pass?: string }).pass !== "pw" || opts.servername === "smtp.wrong.example") {
+            throw Object.assign(new Error("Invalid login"), { code: "EAUTH" });
+          }
+          return true;
+        },
+        close() {},
+      };
+    },
+  },
+}));
+
+const answers: Record<string, string[]> = {
+  "imap.own.example": ["203.0.114.20"],
+  "smtp.own.example": ["203.0.114.21"],
+  "smtp.wrong.example": ["203.0.114.22"],
+  "down.example.net": ["203.0.114.23"],
+  "intranet.example": ["10.0.0.5"],
+};
+vi.mock("node:dns/promises", () => {
+  const lookup = async (host: string) => {
+    const list = answers[host];
+    if (!list?.length) throw Object.assign(new Error(`ENOTFOUND ${host}`), { code: "ENOTFOUND" });
+    return list.map((address) => ({ address, family: 4 }));
+  };
+  class Resolver {
+    async resolveSrv(): Promise<never> {
+      throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+    }
+    async resolveMx(): Promise<never> {
+      throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+    }
+  }
+  return { default: { lookup, Resolver }, lookup, Resolver };
+});
+
+let app: FastifyInstance;
+let dir: string;
+
+const own = { imap: { host: "imap.own.example", port: 993, security: "ssl" }, smtp: { host: "smtp.own.example", port: 587, security: "starttls" } };
+const basic = (user: string, pass: string) => "Basic " + Buffer.from(`${user}:${pass}`).toString("base64");
+let ip = 10;
+const login = (payload: Record<string, unknown>) =>
+  app.inject({ method: "POST", url: "/api/login", payload, remoteAddress: `192.0.2.${ip++}` });
+
+async function start(): Promise<void> {
+  vi.resetModules();
+  ({ app } = (await import("../../src/server.js")) as unknown as { app: FastifyInstance });
+  await app.ready();
+}
+
+beforeAll(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-proxy-manual-"));
+  const providers = {
+    posteo: {
+      domains: ["posteo.de"],
+      imap: { host: "imap.posteo.de", port: 993, secure: true },
+      smtp: { host: "smtp.posteo.de", port: 465, secure: true },
+      sieve: null,
+      carddav: null,
+      auth: { mech: ["PLAIN"] },
+    },
+  };
+  fs.writeFileSync(path.join(dir, "providers.json"), JSON.stringify(providers));
+  Object.assign(process.env, {
+    PORT: "0",
+    LISTEN_HOST: "127.0.0.1",
+    PUBLIC_URL: "http://127.0.0.1",
+    DATA_DIR: dir,
+    PROVIDERS_FILE: path.join(dir, "providers.json"),
+    DEFAULT_PROVIDER: "none",
+    DISCOVERY: "srv",
+    VAULT_KEY: crypto.randomBytes(32).toString("base64"),
+    SESSION_HMAC_KEY: crypto.randomBytes(32).toString("base64"),
+    LOG_LEVEL: "silent",
+  });
+  delete process.env.GMAIL_OAUTH_CLIENT_FILE;
+  await start();
+}, 60_000);
+
+afterAll(async () => {
+  await app?.close();
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* left for the OS temp cleanup */
+  }
+});
+
+describe("servers named by hand", () => {
+  it("are parsed strictly: plain host names, a port, ssl or starttls", () => {
+    expect(parseManualServers(own)).toEqual(own);
+    expect(parseManualServers({ ...own, imap: { ...own.imap, host: "IMAP.Own.Example." } })).toEqual(own);
+    expect(parseManualServers({ ...own, imap: { ...own.imap, host: "10.0.0.1" } })).toEqual({ error: "invalid_imap_host" });
+    expect(parseManualServers({ ...own, imap: { ...own.imap, host: "localhost" } })).toEqual({ error: "invalid_imap_host" });
+    expect(parseManualServers({ ...own, smtp: { ...own.smtp, port: 70000 } })).toEqual({ error: "invalid_smtp_port" });
+    expect(parseManualServers({ ...own, smtp: { ...own.smtp, security: "none" } })).toEqual({ error: "invalid_smtp_security" });
+    expect(parseManualServers("x")).toEqual({ error: "invalid_servers" });
+  });
+
+  it("are kept under a key made from the servers, and read back only under it", () => {
+    const { name, provider } = manualProvider(parseManualServers(own) as never);
+    expect(name).toMatch(/^manual:[0-9a-f]{16}$/);
+    expect(provider).toMatchObject({ imap: { host: "imap.own.example", secure: true }, smtp: { port: 587, secure: false, starttls: true }, manual: true });
+    expect(storedManualProvider(name, JSON.stringify(provider))).toEqual(provider);
+    expect(storedManualProvider("manual:0000000000000000", JSON.stringify(provider))).toBeNull();
+  });
+
+  it("an address no provider serves is answered with the reason, so a client can ask for servers", async () => {
+    const res = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "pw") } });
+    expect(res.statusCode).toBe(401);
+    expect(res.json()).toEqual({ error: "unauthorized", reason: "no_mail_server" });
+  });
+
+  it("are refused where a provider serves the address", async () => {
+    const res = await login({ username: "a@posteo.de", password: "pw", servers: own });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().reason).toBe("mail_server_known");
+  });
+
+  it("say which server failed and why, keeping nothing", async () => {
+    const wrongPw = await login({ username: "ann@own.example", password: "nope", servers: own });
+    expect([wrongPw.statusCode, wrongPw.json().reason]).toEqual([401, "imap_refused"]);
+    const smtp = await login({ username: "ann@own.example", password: "pw", servers: { ...own, smtp: { host: "smtp.wrong.example", port: 465, security: "ssl" } } });
+    expect([smtp.statusCode, smtp.json().reason]).toEqual([401, "smtp_refused"]);
+    const down = await login({ username: "ann@own.example", password: "pw", servers: { ...own, imap: { host: "down.example.net", port: 993, security: "ssl" } } });
+    expect([down.statusCode, down.json().reason]).toEqual([502, "imap_unreachable"]);
+    const inside = await login({ username: "ann@own.example", password: "pw", servers: { ...own, imap: { host: "intranet.example", port: 993, security: "ssl" } } });
+    expect([inside.statusCode, inside.json().reason]).toEqual([422, "imap_not_public"]);
+    const bad = await login({ username: "ann@own.example", password: "pw", servers: { imap: own.imap } });
+    expect([bad.statusCode, bad.json().error]).toEqual([400, "invalid_smtp"]);
+    const still = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "pw") } });
+    expect(still.statusCode).toBe(401);
+  });
+
+  it("once proved, serve that address with those credentials, over the checked addresses, also after a restart", async () => {
+    imapOptions.length = 0;
+    smtpOptions.length = 0;
+    const res = await login({ username: "Ann@own.example", password: "pw", servers: own });
+    expect(res.json()).toEqual(expect.objectContaining({ token: expect.any(String) }));
+    expect(imapOptions[0]).toMatchObject({ host: "203.0.114.20", servername: "imap.own.example", port: 993, secure: true });
+    expect(smtpOptions[0]).toMatchObject({ host: "203.0.114.21", servername: "smtp.own.example", port: 587, secure: false, requireTLS: true });
+    const session = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "pw") } });
+    expect(session.statusCode).toBe(200);
+    // Another password for the address does not reach the named servers.
+    imapOptions.length = 0;
+    const other = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "guess") } });
+    expect([other.statusCode, other.json().reason]).toEqual([401, "no_mail_server"]);
+    expect(imapOptions).toEqual([]);
+    // Nor do other addresses of the domain.
+    const neighbour = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("bob@own.example", "pw") } });
+    expect(neighbour.statusCode).toBe(401);
+
+    await app.close();
+    await start();
+    const again = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("ann@own.example", "pw") } });
+    expect(again.statusCode).toBe(200);
+  });
+});

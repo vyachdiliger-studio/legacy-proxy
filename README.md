@@ -429,13 +429,16 @@ Every login resolves to exactly one provider, in this order:
    (see below);
 3. with [discovery](#discovery) turned on, the mail servers the domain
    publishes itself;
-4. `DEFAULT_PROVIDER` otherwise.
+4. `DEFAULT_PROVIDER`, when `providers.json` has it;
+5. the servers the user [named by hand](#servers-named-by-hand) for this
+   address, with this password.
 
 If none of these gives a provider (the domain is not listed, discovery is off
 or finds nothing, and `DEFAULT_PROVIDER` names no entry in `providers.json`),
-the login is answered `401` and counts as a failed login. The log says
-`login refused: the email domain is not in providers.json ...` with the
-domain.
+the login is answered `401` with `"reason": "no_mail_server"` and counts as a
+failed login. The log says `login refused: the email domain is not in
+providers.json ...` with the domain. A client can then ask the user for the
+servers.
 
 Give each provider a `domains` array to enable step 2:
 
@@ -553,6 +556,44 @@ The proxy is public, so what a domain publishes is not trusted:
 - Discovery runs only after a login took a login slot, and a login that finds
   no provider counts as a failed login (see [Login limits](#login-limits)), so
   a caller can't make the proxy look up domains without limit.
+
+### Servers named by hand
+
+For an address nothing above serves, a client may send the servers the user
+names, as mail clients ask for them when they can't find any, in the
+`/api/login` body:
+
+```json
+{
+  "username": "ann@example.org",
+  "password": "...",
+  "servers": {
+    "imap": { "host": "imap.example.org", "port": 993, "security": "ssl" },
+    "smtp": { "host": "smtp.example.org", "port": 587, "security": "starttls" }
+  }
+}
+```
+
+The proxy logs in at the IMAP server and at the SMTP submission server before
+it keeps them. A failure says which and why in `reason`: `imap_refused` or
+`smtp_refused` (401: the server refused the password), `imap_unreachable` or
+`smtp_unreachable` (502), `imap_not_public` or `smtp_not_public` (422). An
+address that a provider serves is answered `409` with `mail_server_known`.
+
+What a user names is untrusted, as with discovery:
+
+- `security` is `ssl` (implicit TLS) or `starttls`; there is no plain
+  connection. Certificates must be valid for the host name.
+- A host must be a plain host name that resolves to public addresses only,
+  and every connection resolves it again and goes to the checked address.
+- The servers serve that address only, and only with the password they were
+  proved with (the address's case aside). Another password for the address,
+  or another address of the domain, gets `no_mail_server` again: nobody can
+  point someone else's address at a server of their choosing.
+- Accounts on them are stored under `manual:<hash of the servers>`, so other
+  servers for the same address are another account. The servers are kept in
+  the database and serve their address again after a restart; a later login
+  with servers for the address replaces them.
 
 ### Gmail
 

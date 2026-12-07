@@ -50,6 +50,12 @@ export interface ProviderConfig {
    * connect and the connection goes to the address that passed the check.
    */
   discovered?: { domain: string; source: DiscoverySource };
+  /**
+   * Set on servers a user named by hand (auth/manual.ts), never in
+   * providers.json. Connected to like a discovered provider: the host is
+   * resolved and checked at every connect.
+   */
+  manual?: true;
 }
 
 /** Where discovery looks for a domain's mail servers, always in this order. */
@@ -86,6 +92,8 @@ export interface AppConfig {
    * key from here; the server fills it from the database at start.
    */
   discovered?: Map<string, ProviderConfig>;
+  /** Servers users named by hand (auth/manual.ts), by their `manual:<hash>` key; filled from the database at start. */
+  manual?: Map<string, ProviderConfig>;
   limits: {
     maxConcurrentRequests: number;
     maxObjectsInGet: number;
@@ -335,6 +343,7 @@ export function loadConfig(): AppConfig {
       allowedHosts: parseDiscoveryAllowedHosts(process.env.DISCOVERY_ALLOWED_HOSTS),
     },
     discovered: new Map(),
+    manual: new Map(),
     limits: {
       maxConcurrentRequests: Number(process.env.MAX_CONCURRENT_REQUESTS ?? 10),
       maxObjectsInGet: Number(process.env.MAX_OBJECTS_IN_GET ?? 500),

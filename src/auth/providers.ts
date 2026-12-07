@@ -1,6 +1,7 @@
 import net from "node:net";
 import type { AppConfig, ProviderConfig } from "../util/config.js";
 import { mxDomain, providerForMx } from "./mx.js";
+import { MANUAL_PREFIX } from "./manual.js";
 
 export type ProviderService = "imap" | "smtp" | "sieve" | "carddav";
 
@@ -103,6 +104,10 @@ export function validateProviders(providers: Record<string, ProviderConfig>): vo
       problems.push(`provider "${name}": names starting with "${DISCOVERED_PREFIX}" are kept for discovered providers`);
       continue;
     }
+    if (name.startsWith(MANUAL_PREFIX)) {
+      problems.push(`provider "${name}": names starting with "${MANUAL_PREFIX}" are kept for servers users name by hand`);
+      continue;
+    }
     if (!raw || typeof raw !== "object") {
       problems.push(`provider "${name}": must be an object`);
       continue;
@@ -159,6 +164,8 @@ export function resolveProvider(cfg: AppConfig, name?: string): ProviderConfig {
   // checked at discovery, so nothing is interpolated.
   const found = key.startsWith(DISCOVERED_PREFIX) ? cfg.discovered?.get(key.slice(DISCOVERED_PREFIX.length)) : undefined;
   if (found) return structuredClone(found);
+  const named = key.startsWith(MANUAL_PREFIX) ? cfg.manual?.get(key) : undefined;
+  if (named) return structuredClone(named);
   throw new Error(`Unknown provider: ${key}`);
 }
 

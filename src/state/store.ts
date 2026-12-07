@@ -273,6 +273,21 @@ CREATE TABLE IF NOT EXISTS discovered_provider (
   config   TEXT    NOT NULL,
   saved_at INTEGER NOT NULL
 );
+
+-- Servers a user named by hand (auth/manual.ts), by their manual:<hash> key,
+-- and which of them serves an address: only with the credentials (their tag)
+-- a login there proved.
+CREATE TABLE IF NOT EXISTS manual_provider (
+  name     TEXT    PRIMARY KEY,
+  config   TEXT    NOT NULL,
+  saved_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS manual_login (
+  address  TEXT    PRIMARY KEY,
+  cred_tag TEXT    NOT NULL,
+  provider TEXT    NOT NULL,
+  saved_at INTEGER NOT NULL
+);
 `;
 
 // Columns added to tables that existing databases already have.
@@ -458,6 +473,33 @@ export class Store {
       `INSERT INTO discovered_provider(domain, config, saved_at) VALUES(?,?,?)
        ON CONFLICT(domain) DO UPDATE SET config = excluded.config, saved_at = excluded.saved_at`,
     ).run(domain, config, Date.now());
+  }
+
+  /** Keep hand-named servers `name` (JSON) as the ones serving `address` with the credentials tagged `tag`. */
+  saveManualLogin(address: string, tag: string, name: string, config: string): void {
+    const now = Date.now();
+    this.db.transaction(() => {
+      this.prep(
+        `INSERT INTO manual_provider(name, config, saved_at) VALUES(?,?,?)
+         ON CONFLICT(name) DO UPDATE SET config = excluded.config, saved_at = excluded.saved_at`,
+      ).run(name, config, now);
+      this.prep(
+        `INSERT INTO manual_login(address, cred_tag, provider, saved_at) VALUES(?,?,?,?)
+         ON CONFLICT(address) DO UPDATE SET cred_tag = excluded.cred_tag, provider = excluded.provider, saved_at = excluded.saved_at`,
+      ).run(address, tag, name, now);
+    })();
+  }
+
+  /** The hand-named servers serving `address`, and the tag of the credentials they serve it with. */
+  manualLogin(address: string): { cred_tag: string; provider: string } | undefined {
+    return this.prep(`SELECT cred_tag, provider FROM manual_login WHERE address = ?`).get(address) as
+      | { cred_tag: string; provider: string }
+      | undefined;
+  }
+
+  /** Every kept hand-named provider. */
+  manualProviders(): { name: string; config: string }[] {
+    return this.prep(`SELECT name, config FROM manual_provider`).all() as { name: string; config: string }[];
   }
 
   /** Every kept discovered provider. */
