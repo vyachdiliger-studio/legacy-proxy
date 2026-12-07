@@ -203,18 +203,20 @@ describe("servers named by hand", () => {
   it("can be checked one by one before they are named, and nothing is kept", async () => {
     const check = (payload: Record<string, unknown>) =>
       app.inject({ method: "POST", url: "/api/check-servers", payload, remoteAddress: `192.0.2.${ip++}` });
-    const res = await check({
-      username: "cat@own.example",
-      password: "pw",
-      imap: [own.imap, { host: "down.example.net", port: 993, security: "ssl" }, { host: "preauth.example", port: 143, security: "starttls" }, { host: "intranet.example", port: 993, security: "ssl" }],
-      smtp: [own.smtp, { host: "smtp.wrong.example", port: 465, security: "ssl" }],
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ imap: ["ok", "unreachable", "refused", "not_public"], smtp: ["ok", "refused"] });
+    const one = async (service: "imap" | "smtp", server: Record<string, unknown>) =>
+      (await check({ username: "cat@own.example", password: "pw", [service]: [server] })).json()[service][0];
+    expect(await one("imap", own.imap)).toBe("ok");
+    expect(await one("imap", { host: "down.example.net", port: 993, security: "ssl" })).toBe("unreachable");
+    expect(await one("imap", { host: "preauth.example", port: 143, security: "starttls" })).toBe("refused");
+    expect(await one("imap", { host: "intranet.example", port: 993, security: "ssl" })).toBe("not_public");
+    expect(await one("smtp", own.smtp)).toBe("ok");
+    expect(await one("smtp", { host: "smtp.wrong.example", port: 465, security: "ssl" })).toBe("refused");
+    // A password goes to one server per service.
+    expect((await check({ username: "cat@own.example", password: "pw", imap: [own.imap, own.imap] })).statusCode).toBe(400);
     const wrong = await check({ username: "cat@own.example", password: "nope", imap: [own.imap] });
     expect(wrong.json()).toEqual({ imap: ["refused"] });
     expect((await check({ username: "cat@own.example", password: "pw", imap: [{ ...own.imap, port: 22 }] })).statusCode).toBe(400);
-    expect((await check({ username: "cat@own.example", password: "pw", imap: Array(7).fill(own.imap) })).statusCode).toBe(400);
+    expect((await check({ username: "cat@own.example", find: true, imap: Array(7).fill(own.imap) })).statusCode).toBe(400);
     expect((await check({ username: "a@posteo.de", password: "pw", imap: [own.imap] })).statusCode).toBe(409);
     // find: no password at all, only whether each server answers.
     imapOptions.length = 0;

@@ -345,10 +345,12 @@ async function withDial<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Does `entry` answer at its checked address, without any credential (auth/reach.ts)? */
-async function answers(entry: ServerEntry): Promise<boolean> {
+/** Does `entry` answer at its checked address, without any credential (auth/reach.ts)? Not tried once `ended`. */
+async function answers(entry: ServerEntry, ended: { done: boolean }): Promise<boolean> {
   if (!hostAllowed(entry.host, cfg.discovery?.allowedHosts ?? [])) return false;
   return withDial(async () => {
+    // A find that ran out of time dials nothing more, queued or not.
+    if (ended.done) return false;
     try {
       const { address } = await resolvePublicAddress(entry.host);
       return await reachable(entry.host, address, entry.port, entry.security);
@@ -536,7 +538,10 @@ app.post("/api/check-servers", async (req, reply) => {
   for (const service of ["imap", "smtp"] as const) {
     const raw = b[service];
     if (raw === undefined) continue;
-    if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_CHECKED_SERVERS) return reply.code(400).send({ error: `invalid_${service}` });
+    // A password goes to one server per service, the one the user picked; find may ask several.
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > (find ? MAX_CHECKED_SERVERS : 1)) {
+      return reply.code(400).send({ error: `invalid_${service}` });
+    }
     const entries: ServerEntry[] = [];
     for (const item of raw) {
       const entry = parseServerEntry(item, service);
@@ -559,6 +564,7 @@ app.post("/api/check-servers", async (req, reply) => {
     type Result = CheckResult | "reachable";
     const answer: Partial<Record<"imap" | "smtp", Result[]>> = {};
     const allowed = cfg.discovery?.allowedHosts ?? [];
+    const ended = { done: false };
     const deadline = (ms: number) => new Promise<"late">((resolve) => setTimeout(() => resolve("late"), ms).unref());
     await Promise.all(
       (["imap", "smtp"] as const).map(async (service) => {
@@ -569,7 +575,7 @@ app.post("/api/check-servers", async (req, reply) => {
           ? await Promise.all(
               distinct.map(async (e) => {
                 if (!hostAllowed(e.host, allowed)) return "not_public" as const;
-                const reached = await Promise.race([answers(e), deadline(FIND_TIMEOUT_MS)]);
+                const reached = await Promise.race([answers(e, ended), deadline(FIND_TIMEOUT_MS)]);
                 return reached === true ? ("reachable" as const) : ("unreachable" as const);
               }),
             )
@@ -578,8 +584,13 @@ app.post("/api/check-servers", async (req, reply) => {
         answer[service] = entries.map((e) => results.get(key(e))!);
       }),
     );
-    const good = find ? "reachable" : "ok";
-    if (Object.values(answer).every((list) => list?.includes(good))) outcome = "accepted";
+    ended.done = true;
+    if (find) {
+      // No password was checked: an answer clears no failed login, finding nothing counts as one.
+      outcome = Object.values(answer).some((list) => list?.includes("reachable")) ? "error" : "refused";
+    } else if (Object.values(answer).every((list) => list?.includes("ok"))) {
+      outcome = "accepted";
+    }
     return answer;
   } finally {
     gate.finish(outcome);

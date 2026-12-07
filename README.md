@@ -584,19 +584,21 @@ address that a provider serves is answered `409` with `mail_server_known`;
 
 Before that, a client may check servers, without naming them:
 `POST /api/check-servers` with `{ "username", "password", "imap": [server],
-"smtp": [server] }` (either list or both, at most 6 servers each, in the form
-above) logs in at each at once and answers `{ "imap": [result], "smtp":
+"smtp": [server] }` (either list or both, one server each, in the form above:
+the password goes only to the server the user picked) logs in at each and answers `{ "imap": [result], "smtp":
 [result] }` in the same order, a result being `ok`, `refused` (the server
 refused the password, or let anyone in without it), `unreachable` or
 `not_public`. With `"find": true` and no password, nothing is logged in at:
 each server is only asked whether it answers (a TLS handshake with a valid
 certificate, or a connection for STARTTLS), the results being `reachable`,
-`unreachable` or `not_public`, within 20 seconds in all. A client can offer
+`unreachable` or `not_public`, within 20 seconds in all (at most 6 servers
+per list; nothing more is dialled after that). A client can offer
 the usual names and ports this way and let the user check the one that
 answers. Nothing is kept. Duplicates are asked once, and at most 16
 connections to such servers run at once across all checks. One check takes
 one login slot and counts as a failed login unless every list had a server
-that accepted the login (or answered, for `find`); an address a provider
+that accepted the login; a `find` clears no failed login, and counts as one
+when no server answered; an address a provider
 serves is answered `409` with `mail_server_known`, and with `MANUAL_SERVERS`
 off the route is `404`.
 
