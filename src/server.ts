@@ -271,15 +271,15 @@ function loadManualProviders(): void {
 // How long each phase of a probe of hand-named servers may take.
 const MANUAL_PROBE_TIMEOUT_MS = 15_000;
 
-type ManualFailure = { ok: false; status: number; reason: string; outcome: "refused" | "error" };
+type ManualFailure = { ok: false; status: number; reason: string };
 
 /** Why a connection to a hand-named server failed, as an answer; `service` is imap or smtp. */
 function manualFailure(service: "imap" | "smtp", e: unknown, refused: boolean): ManualFailure {
   if (e instanceof DiscoveryRefusal && !/does not resolve|timed out/.test(e.message)) {
-    return { ok: false, status: 422, reason: `${service}_not_public`, outcome: "error" };
+    return { ok: false, status: 422, reason: `${service}_not_public` };
   }
-  if (refused) return { ok: false, status: 401, reason: `${service}_refused`, outcome: "refused" };
-  return { ok: false, status: 502, reason: `${service}_unreachable`, outcome: "error" };
+  if (refused) return { ok: false, status: 401, reason: `${service}_refused` };
+  return { ok: false, status: 502, reason: `${service}_unreachable` };
 }
 
 /**
@@ -293,16 +293,16 @@ async function proveManual(
   const { name, provider } = manualProvider(servers);
   const allowed = cfg.discovery?.allowedHosts ?? [];
   if (!hostAllowed(servers.imap.host, allowed) || !hostAllowed(servers.smtp.host, allowed)) {
-    return { ok: false, status: 422, reason: hostAllowed(servers.imap.host, allowed) ? "smtp_not_public" : "imap_not_public", outcome: "error" };
+    return { ok: false, status: 422, reason: hostAllowed(servers.imap.host, allowed) ? "smtp_not_public" : "imap_not_public" };
   }
   let probe;
   try {
     probe = await openImap({ provider, creds, timeoutMs: MANUAL_PROBE_TIMEOUT_MS });
   } catch (e) {
     // A PREAUTH greeting logs nobody in with the password: not a proof, and not a wrong password either.
-    if ((e as { preauth?: unknown }).preauth) return { ok: false, status: 401, reason: "imap_refused", outcome: "error" };
+    if ((e as { preauth?: unknown }).preauth) return { ok: false, status: 401, reason: "imap_refused" };
     const failure = manualFailure("imap", e, isCredentialRefusal(e));
-    if (failure.outcome === "error") log.warn({ ...imapErrorDetails(e), provider: name }, "hand-named IMAP server: no login");
+    if (failure.status !== 401) log.warn({ ...imapErrorDetails(e), provider: name }, "hand-named IMAP server: no login");
     return failure;
   }
   try {
@@ -311,7 +311,7 @@ async function proveManual(
     probe.close();
     const err = e as { code?: unknown; responseCode?: unknown; message?: string };
     const failure = manualFailure("smtp", e, err.code === "EAUTH" && err.responseCode === 535);
-    if (failure.outcome === "error") log.warn({ err: err.message, provider: name }, "hand-named SMTP server: no login");
+    if (failure.status !== 401) log.warn({ err: err.message, provider: name }, "hand-named SMTP server: no login");
     return failure;
   }
   return { ok: true, name, provider, probe };
@@ -358,6 +358,8 @@ app.post("/api/login", async (req, reply) => {
     password: body.password,
     accessToken: body.accessToken,
   };
+  // An OAuth login without a token would send the password under it.
+  if (creds.mech === "XOAUTH2" && !creds.accessToken) return reply.code(400).send({ error: "invalid login request" });
   if (body.servers !== undefined && !manualServersOn) return reply.code(400).send({ error: "servers named by hand are off" });
   const servers = body.servers === undefined ? undefined : parseManualServers(body.servers);
   if (servers && "error" in servers) return reply.code(400).send({ error: servers.error });
@@ -379,7 +381,8 @@ app.post("/api/login", async (req, reply) => {
     }
     const proved = await proveManual(servers, creds);
     if (!proved.ok) {
-      gate.finish(proved.outcome);
+      // Every failed attempt counts, an unreachable server too: naming servers can't probe hosts without limit.
+      gate.finish("refused");
       return reply.code(proved.status).send({ error: "auth failed", reason: proved.reason });
     }
     found = { name: proved.name, provider: proved.provider };
