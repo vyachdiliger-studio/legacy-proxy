@@ -13,7 +13,14 @@ import { emailDomain, resolveLoginProvider, resolveProvider, type LoginProvider 
 import { ProviderDiscovery, storedDiscoveredProvider } from "./auth/discovery.js";
 import { MxLookup } from "./auth/mx.js";
 import { verifySmtp } from "./smtp/submit.js";
-import { manualProvider, parseManualServers, storedManualProvider, type ManualServers } from "./auth/manual.js";
+import {
+  manualProvider,
+  parseManualServers,
+  parseServerEntry,
+  storedManualProvider,
+  type ManualServers,
+  type ServerEntry,
+} from "./auth/manual.js";
 import { DiscoveryRefusal, hostAllowed } from "./auth/discovery.js";
 import { sealCredentials, openCredentials, sealPlace, type Credentials } from "./auth/credentials.js";
 import {
@@ -317,6 +324,29 @@ async function proveManual(
   return { ok: true, name, provider, probe };
 }
 
+/** What a check of one server a user named found. */
+type CheckResult = "ok" | "refused" | "unreachable" | "not_public";
+
+/** Log in at one server a user named, as /api/login would, and leave: nothing is kept. */
+async function checkServer(service: "imap" | "smtp", entry: ServerEntry, creds: Credentials): Promise<CheckResult> {
+  if (!hostAllowed(entry.host, cfg.discovery?.allowedHosts ?? [])) return "not_public";
+  const { provider } = manualProvider({ imap: entry, smtp: entry });
+  try {
+    if (service === "imap") (await openImap({ provider, creds, timeoutMs: MANUAL_PROBE_TIMEOUT_MS })).close();
+    else await verifySmtp(provider, creds, MANUAL_PROBE_TIMEOUT_MS);
+    return "ok";
+  } catch (e) {
+    const err = e as { preauth?: unknown; code?: unknown; responseCode?: unknown };
+    if (err.preauth) return "refused";
+    const refused = service === "imap" ? isCredentialRefusal(e) : err.code === "EAUTH" && err.responseCode === 535;
+    const failure = manualFailure(service, e, refused);
+    return failure.status === 422 ? "not_public" : failure.status === 401 ? "refused" : "unreachable";
+  }
+}
+
+// At most this many servers per service in one check (/api/check-servers).
+const MAX_CHECKED_SERVERS = 6;
+
 /** After a login a discovered provider served succeeded: keep it for the domain's accounts. */
 function keepDiscovered(found: LoginProvider): void {
   const discovered = found.provider.discovered;
@@ -439,6 +469,53 @@ app.post("/api/login", async (req, reply) => {
     makeSession({ accountSlug: slug, username: body.username, gen: account.cred_gen, cf: tag }),
   );
   return { token, accountId: String(account.id), apiUrl: `${cfg.publicUrl}/jmap` };
+});
+
+// Servers a user names by hand, checked one by one before they are named
+// (MANUAL_SERVERS=on): { username, password, imap?: [server], smtp?: [server] },
+// at most MAX_CHECKED_SERVERS each, all at once. Answers { imap?: [result],
+// smtp?: [result] } in the same order, a result being ok, refused,
+// unreachable or not_public. Nothing is kept. One check takes one login
+// slot, and counts as a failed login unless some server accepted the login.
+app.post("/api/check-servers", async (req, reply) => {
+  if (!manualServersOn) return reply.code(404).send({ error: "not found" });
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const { username, password } = b;
+  if (typeof username !== "string" || !username || username.length > MAX_USERNAME_LENGTH) return reply.code(400).send({ error: "invalid request" });
+  if (typeof password !== "string" || !password || password.length > MAX_SECRET_LENGTH) return reply.code(400).send({ error: "invalid request" });
+  if (bridgeSecretOffered(password)) return reply.code(401).send({ error: "auth failed" });
+  const lists: Partial<Record<"imap" | "smtp", ServerEntry[]>> = {};
+  for (const service of ["imap", "smtp"] as const) {
+    const raw = b[service];
+    if (raw === undefined) continue;
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_CHECKED_SERVERS) return reply.code(400).send({ error: `invalid_${service}` });
+    const entries: ServerEntry[] = [];
+    for (const item of raw) {
+      const entry = parseServerEntry(item, service);
+      if ("error" in entry) return reply.code(400).send({ error: entry.error });
+      entries.push(entry);
+    }
+    lists[service] = entries;
+  }
+  if (!lists.imap && !lists.smtp) return reply.code(400).send({ error: "invalid request" });
+
+  const gate = await logins.begin(req.ip, username);
+  if (!gate.ok) return sendLimited(reply, gate);
+  if (await loginProvider(username)) {
+    gate.finish("error");
+    return reply.code(409).send({ error: "mail server known", reason: "mail_server_known" });
+  }
+  const creds: Credentials = { mech: "PLAIN", username, password };
+  const answer: Partial<Record<"imap" | "smtp", CheckResult[]>> = {};
+  await Promise.all(
+    (["imap", "smtp"] as const).map(async (service) => {
+      const entries = lists[service];
+      if (entries) answer[service] = await Promise.all(entries.map((e) => checkServer(service, e, creds)));
+    }),
+  );
+  const accepted = Object.values(answer).some((results) => results?.includes("ok"));
+  gate.finish(accepted ? "accepted" : "refused");
+  return answer;
 });
 
 // Ends the caller's own session token. Other sessions of the account, and the

@@ -47,25 +47,27 @@ export interface ManualServers {
   smtp: ServerEntry;
 }
 
+/** One server of a request, or a reason it can't be used. */
+export function parseServerEntry(raw: unknown, service: "imap" | "smtp"): ServerEntry | { error: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: `invalid_${service}` };
+  const e = raw as Record<string, unknown>;
+  const ascii = typeof e.host === "string" && e.host.length <= 253 ? domainToASCII(e.host.trim().toLowerCase()) : "";
+  const host = ascii ? plainHostName(ascii) : null;
+  if (!host) return { error: `invalid_${service}_host` };
+  if (typeof e.port !== "number" || !(MANUAL_PORTS[service] as readonly number[]).includes(e.port)) {
+    return { error: `invalid_${service}_port` };
+  }
+  if (e.security !== "ssl" && e.security !== "starttls") return { error: `invalid_${service}_security` };
+  return { host, port: e.port, security: e.security };
+}
+
 /** The servers of a `/api/login` body, or a reason they can't be used. */
 export function parseManualServers(value: unknown): ManualServers | { error: string } {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { error: "invalid_servers" };
   const v = value as Record<string, unknown>;
-  const entry = (raw: unknown, service: "imap" | "smtp"): ServerEntry | { error: string } => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: `invalid_${service}` };
-    const e = raw as Record<string, unknown>;
-    const ascii = typeof e.host === "string" && e.host.length <= 253 ? domainToASCII(e.host.trim().toLowerCase()) : "";
-    const host = ascii ? plainHostName(ascii) : null;
-    if (!host) return { error: `invalid_${service}_host` };
-    if (typeof e.port !== "number" || !(MANUAL_PORTS[service] as readonly number[]).includes(e.port)) {
-      return { error: `invalid_${service}_port` };
-    }
-    if (e.security !== "ssl" && e.security !== "starttls") return { error: `invalid_${service}_security` };
-    return { host, port: e.port, security: e.security };
-  };
-  const imap = entry(v.imap, "imap");
+  const imap = parseServerEntry(v.imap, "imap");
   if ("error" in imap) return imap;
-  const smtp = entry(v.smtp, "smtp");
+  const smtp = parseServerEntry(v.smtp, "smtp");
   if ("error" in smtp) return smtp;
   return { imap, smtp };
 }

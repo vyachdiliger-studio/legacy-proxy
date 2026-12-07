@@ -190,6 +190,27 @@ describe("servers named by hand", () => {
     expect(still.statusCode).toBe(401);
   });
 
+  it("can be checked one by one before they are named, and nothing is kept", async () => {
+    const check = (payload: Record<string, unknown>) =>
+      app.inject({ method: "POST", url: "/api/check-servers", payload, remoteAddress: `192.0.2.${ip++}` });
+    const res = await check({
+      username: "cat@own.example",
+      password: "pw",
+      imap: [own.imap, { host: "down.example.net", port: 993, security: "ssl" }, { host: "preauth.example", port: 143, security: "starttls" }, { host: "intranet.example", port: 993, security: "ssl" }],
+      smtp: [own.smtp, { host: "smtp.wrong.example", port: 465, security: "ssl" }],
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ imap: ["ok", "unreachable", "refused", "not_public"], smtp: ["ok", "refused"] });
+    const wrong = await check({ username: "cat@own.example", password: "nope", imap: [own.imap] });
+    expect(wrong.json()).toEqual({ imap: ["refused"] });
+    expect((await check({ username: "cat@own.example", password: "pw", imap: [{ ...own.imap, port: 22 }] })).statusCode).toBe(400);
+    expect((await check({ username: "cat@own.example", password: "pw", imap: Array(7).fill(own.imap) })).statusCode).toBe(400);
+    expect((await check({ username: "a@posteo.de", password: "pw", imap: [own.imap] })).statusCode).toBe(409);
+    // Checked, not named: the address still has no mail server.
+    const session = await app.inject({ method: "GET", url: "/jmap/session", headers: { authorization: basic("cat@own.example", "pw") } });
+    expect([session.statusCode, session.json().reason]).toEqual([401, "no_mail_server"]);
+  });
+
   it("once proved, serve that address with those credentials, over the checked addresses, also after a restart", async () => {
     imapOptions.length = 0;
     smtpOptions.length = 0;
