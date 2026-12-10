@@ -34,9 +34,28 @@ interface ImapflowPart {
   childNodes?: ImapflowPart[] | null;
 }
 
+// An RFC 2231 extended value, `UTF-8''percent-encoded`, left as it came.
+// imapflow decodes one that a server hands over as a plain `filename` only
+// when the charset is in lower case; Yandex sends "UTF-8''%D0%9D...". Only
+// UTF-8, only RFC 2231 attribute characters and at least one escape: a literal
+// name that looks exactly like that stays ambiguous, and is decoded too.
+const EXTENDED_VALUE = /^utf-8'[A-Za-z0-9-]*'((?:[!#$&+\-.0-9A-Z^_`a-z{|}~]|%[0-9A-Fa-f]{2})*%[0-9A-Fa-f]{2}(?:[!#$&+\-.0-9A-Z^_`a-z{|}~]|%[0-9A-Fa-f]{2})*)$/i;
+
+function decodeExtendedValue(value: string): string {
+  const m = EXTENDED_VALUE.exec(value);
+  if (!m) return value;
+  const bytes = Buffer.from(m[1]!.replace(/%([0-9A-Fa-f]{2})/g, (_x, hex: string) => String.fromCharCode(parseInt(hex, 16))), "latin1");
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    // Not UTF-8 after all: the name as it came.
+    return value;
+  }
+}
+
 function paramName(parameters: Record<string, string> | undefined, dispParams: Record<string, string> | null | undefined): string | null {
-  if (dispParams?.filename) return dispParams.filename;
-  if (parameters?.name) return parameters.name;
+  if (dispParams?.filename) return decodeExtendedValue(dispParams.filename);
+  if (parameters?.name) return decodeExtendedValue(parameters.name);
   return null;
 }
 
